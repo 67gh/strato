@@ -60,6 +60,7 @@ namespace skyline::gpu {
         std::array<u8, VK_UUID_SIZE> pipelineCacheUuid{}; //!< The `pipelineCacheUUID` Vulkan property
 
         std::bitset<7> bcnSupport{}; //!< Bitmask of BCn texture formats supported, it is ordered as BC1, BC2, BC3, BC4, BC5, BC6H and BC7
+        std::bitset<14> astcSupport{}; //!< Bitmask of ASTC texture formats supported, it is ordered as 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8, 10x5, 10x6, 10x8, 10x10, 12x10 and 12x12
         bool supportsAdrenoDirectMemoryImport{};
 
         /**

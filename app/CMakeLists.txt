@@ -292,6 +292,18 @@ add_library(skyline SHARED
         ${source_DIR}/skyline/gpu/command_scheduler.cpp
         ${source_DIR}/skyline/gpu/diagnostics.cpp
         ${source_DIR}/skyline/gpu/descriptor_allocator.cpp
+        ${source_DIR}/skyline/gpu/texture/astc_decoder.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_block_sizes2.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_color_unquantize.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_decompress_symbolic.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_image_load_store.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_integer_sequence.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_mathlib.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_mathlib_softfloat.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_partition_tables.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_quantization.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_symbolic_physical.cpp
+        ${source_DIR}/skyline/gpu/texture/astc/astc_weight_quant_xfer_tables.cpp
         ${source_DIR}/skyline/gpu/texture/bc_decoder.cpp
         ${source_DIR}/skyline/gpu/texture/texture.cpp
         ${source_DIR}/skyline/gpu/texture/layout.cpp

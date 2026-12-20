@@ -9,6 +9,7 @@
 #include "texture.h"
 #include "layout.h"
 #include "adreno_aliasing.h"
+#include "astc_decoder.h"
 #include "bc_decoder.h"
 #include "bc_encoder.h"
 #include "format.h"
@@ -371,6 +372,37 @@ namespace skyline::gpu {
                             bcn::DecodeBc7(source, destination, level.dimensions.width, level.dimensions.height);
                             break;
 
+                        case vk::Format::eAstc4x4UnormBlock:
+                        case vk::Format::eAstc4x4SrgbBlock:
+                        case vk::Format::eAstc5x4UnormBlock:
+                        case vk::Format::eAstc5x4SrgbBlock:
+                        case vk::Format::eAstc5x5UnormBlock:
+                        case vk::Format::eAstc5x5SrgbBlock:
+                        case vk::Format::eAstc6x5UnormBlock:
+                        case vk::Format::eAstc6x5SrgbBlock:
+                        case vk::Format::eAstc6x6UnormBlock:
+                        case vk::Format::eAstc6x6SrgbBlock:
+                        case vk::Format::eAstc8x5UnormBlock:
+                        case vk::Format::eAstc8x5SrgbBlock:
+                        case vk::Format::eAstc8x6UnormBlock:
+                        case vk::Format::eAstc8x6SrgbBlock:
+                        case vk::Format::eAstc8x8UnormBlock:
+                        case vk::Format::eAstc8x8SrgbBlock:
+                        case vk::Format::eAstc10x5UnormBlock:
+                        case vk::Format::eAstc10x5SrgbBlock:
+                        case vk::Format::eAstc10x6UnormBlock:
+                        case vk::Format::eAstc10x6SrgbBlock:
+                        case vk::Format::eAstc10x8UnormBlock:
+                        case vk::Format::eAstc10x8SrgbBlock:
+                        case vk::Format::eAstc10x10UnormBlock:
+                        case vk::Format::eAstc10x10SrgbBlock:
+                        case vk::Format::eAstc12x10UnormBlock:
+                        case vk::Format::eAstc12x10SrgbBlock:
+                        case vk::Format::eAstc12x12UnormBlock:
+                        case vk::Format::eAstc12x12SrgbBlock:
+                            astc::DecodeR8G8B8A8(source, destination, level.dimensions.width, level.dimensions.height, guest->format->blockWidth, guest->format->blockHeight);
+                            break;
+
                         default:
                             throw exception("Unsupported guest format '{}'", vk::to_string(guest->format->vkFormat));
                     }
@@ -651,8 +683,106 @@ namespace skyline::gpu {
             case vk::Format::eBc7SrgbBlock:
                 return bcnSupport[6] ? format : format::R8G8B8A8Srgb;
 
+            // ASTC formats are only supported by a subset of devices and block sizes, when one is
+            // missing we decode to RGBA on the CPU instead, see astc_decoder.h
+            case vk::Format::eAstc4x4UnormBlock:
+                return traits.astcSupport[0] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc4x4SrgbBlock:
+                return traits.astcSupport[0] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc5x4UnormBlock:
+                return traits.astcSupport[1] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc5x4SrgbBlock:
+                return traits.astcSupport[1] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc5x5UnormBlock:
+                return traits.astcSupport[2] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc5x5SrgbBlock:
+                return traits.astcSupport[2] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc6x5UnormBlock:
+                return traits.astcSupport[3] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc6x5SrgbBlock:
+                return traits.astcSupport[3] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc6x6UnormBlock:
+                return traits.astcSupport[4] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc6x6SrgbBlock:
+                return traits.astcSupport[4] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc8x5UnormBlock:
+                return traits.astcSupport[5] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc8x5SrgbBlock:
+                return traits.astcSupport[5] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc8x6UnormBlock:
+                return traits.astcSupport[6] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc8x6SrgbBlock:
+                return traits.astcSupport[6] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc8x8UnormBlock:
+                return traits.astcSupport[7] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc8x8SrgbBlock:
+                return traits.astcSupport[7] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc10x5UnormBlock:
+                return traits.astcSupport[8] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc10x5SrgbBlock:
+                return traits.astcSupport[8] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc10x6UnormBlock:
+                return traits.astcSupport[9] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc10x6SrgbBlock:
+                return traits.astcSupport[9] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc10x8UnormBlock:
+                return traits.astcSupport[10] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc10x8SrgbBlock:
+                return traits.astcSupport[10] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc10x10UnormBlock:
+                return traits.astcSupport[11] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc10x10SrgbBlock:
+                return traits.astcSupport[11] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc12x10UnormBlock:
+                return traits.astcSupport[12] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc12x10SrgbBlock:
+                return traits.astcSupport[12] ? format : format::R8G8B8A8Srgb;
+            case vk::Format::eAstc12x12UnormBlock:
+                return traits.astcSupport[13] ? format : format::R8G8B8A8Unorm;
+            case vk::Format::eAstc12x12SrgbBlock:
+                return traits.astcSupport[13] ? format : format::R8G8B8A8Srgb;
+
             default:
                 return format;
+        }
+    }
+
+    /**
+     * @brief Checks if a guest format is one of the ASTC block formats used by the Switch TIC
+     */
+    static bool IsAstcGuestFormat(vk::Format format) {
+        switch (format) {
+            case vk::Format::eAstc4x4UnormBlock:
+            case vk::Format::eAstc4x4SrgbBlock:
+            case vk::Format::eAstc5x4UnormBlock:
+            case vk::Format::eAstc5x4SrgbBlock:
+            case vk::Format::eAstc5x5UnormBlock:
+            case vk::Format::eAstc5x5SrgbBlock:
+            case vk::Format::eAstc6x5UnormBlock:
+            case vk::Format::eAstc6x5SrgbBlock:
+            case vk::Format::eAstc6x6UnormBlock:
+            case vk::Format::eAstc6x6SrgbBlock:
+            case vk::Format::eAstc8x5UnormBlock:
+            case vk::Format::eAstc8x5SrgbBlock:
+            case vk::Format::eAstc8x6UnormBlock:
+            case vk::Format::eAstc8x6SrgbBlock:
+            case vk::Format::eAstc8x8UnormBlock:
+            case vk::Format::eAstc8x8SrgbBlock:
+            case vk::Format::eAstc10x5UnormBlock:
+            case vk::Format::eAstc10x5SrgbBlock:
+            case vk::Format::eAstc10x6UnormBlock:
+            case vk::Format::eAstc10x6SrgbBlock:
+            case vk::Format::eAstc10x8UnormBlock:
+            case vk::Format::eAstc10x8SrgbBlock:
+            case vk::Format::eAstc10x10UnormBlock:
+            case vk::Format::eAstc10x10SrgbBlock:
+            case vk::Format::eAstc12x10UnormBlock:
+            case vk::Format::eAstc12x10SrgbBlock:
+            case vk::Format::eAstc12x12UnormBlock:
+            case vk::Format::eAstc12x12SrgbBlock:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -931,6 +1061,7 @@ namespace skyline::gpu {
 
         TRACE_EVENT("gpu", "Texture::SynchronizeGuest");
 
+        bool skipAstcReadback{};
         {
             std::scoped_lock lock{stateMutex};
             if (cpuDirty && dirtyState == DirtyState::Clean) {
@@ -942,11 +1073,30 @@ namespace skyline::gpu {
                 return;
             }
 
-            if (layout != vk::ImageLayout::eUndefined && format != guest->format && !BcReadbackFormat(format->vkFormat, guest->format->vkFormat)) {
-                // A successful trap callback must never expose stale bytes as a completed readback.
-                LOGE("Texture readback conversion unavailable: host {} -> guest {}", vk::to_string(format->vkFormat), vk::to_string(guest->format->vkFormat));
-                throw exception("Unsupported texture readback conversion: {} -> {}", vk::to_string(format->vkFormat), vk::to_string(guest->format->vkFormat));
+            if (layout != vk::ImageLayout::eUndefined && format != guest->format) {
+                if (IsAstcGuestFormat(guest->format->vkFormat)) {
+                    // There is no CPU ASTC encoder for the readback path, a GPU written ASTC texture keeps its guest
+                    // bytes as-is rather than failing the readback, guest memory is never freed while formats differ
+                    LOGW("GPU written ASTC texture readback unavailable, guest contents will be stale: host {} -> guest {}", vk::to_string(format->vkFormat), vk::to_string(guest->format->vkFormat));
+                    skipAstcReadback = true;
+                } else if (!BcReadbackFormat(format->vkFormat, guest->format->vkFormat)) {
+                    // A successful trap callback must never expose stale bytes as a completed readback.
+                    LOGE("Texture readback conversion unavailable: host {} -> guest {}", vk::to_string(format->vkFormat), vk::to_string(guest->format->vkFormat));
+                    throw exception("Unsupported texture readback conversion: {} -> {}", vk::to_string(format->vkFormat), vk::to_string(guest->format->vkFormat));
+                }
             }
+        }
+
+        if (skipAstcReadback) {
+            std::scoped_lock lock{stateMutex};
+            dirtyState = cpuDirty ? DirtyState::CpuDirty : DirtyState::Clean;
+            memoryFreed = false;
+            if (!skipTrap)
+                if (cpuDirty)
+                    gpu.state.process->trap.DeleteTrap(*trapHandle);
+                else
+                    gpu.state.process->trap.TrapRegions(*trapHandle, true); // Trap any future CPU writes to this texture
+            return;
         }
 
         if (layout == vk::ImageLayout::eUndefined) {
