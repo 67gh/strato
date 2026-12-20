@@ -115,8 +115,15 @@ namespace skyline::service::nvdrv::device::nvhost {
 
         fence.id = channelSyncpoint;
 
-        u32 increment{(flags.fenceIncrement ? 2 : 0) + (flags.incrementWithValue ? fence.threshold : 0)};
-        fence.threshold = core.syncpointManager.IncrementSyncpointMaxExt(channelSyncpoint, increment);
+        const u32 pushBufferIncrement{flags.fenceIncrement ? 2 : 0};
+        const u32 valueIncrement{flags.incrementWithValue ? fence.threshold : 0};
+        fence.threshold = core.syncpointManager.IncrementSyncpointMaxExt(channelSyncpoint, pushBufferIncrement + valueIncrement);
+
+        // incrementWithValue is a driver-side increment applied when the job is queued rather than a pushbuffer command,
+        // so the host syncpoint that nvhost waits read must observe it here too, otherwise a wait for a value that only
+        // ever arrives through submissions can never be satisfied (TotK softlocks on its final loading syncpoints)
+        if (valueIncrement)
+            state.soc->host1x.syncpoints.at(channelSyncpoint).host.Increment(valueIncrement);
 
         channelCtx->gpfifo.Push(gpEntries.subspan(0, numEntries));
 

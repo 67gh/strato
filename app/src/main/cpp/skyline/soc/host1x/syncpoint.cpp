@@ -37,8 +37,8 @@ namespace skyline::soc::host1x {
         }
     }
 
-    u32 Syncpoint::Increment() {
-        auto readValue{value.fetch_add(1, std::memory_order_acq_rel) + 1}; // We don't want to constantly do redundant atomic loads
+    u32 Syncpoint::Increment(u32 amount) {
+        auto readValue{value.fetch_add(amount, std::memory_order_acq_rel) + amount}; // We don't want to constantly do redundant atomic loads
 
         std::scoped_lock lock(mutex);
         auto it{waiters.begin()};

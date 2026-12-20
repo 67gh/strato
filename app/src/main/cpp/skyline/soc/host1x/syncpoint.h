@@ -50,9 +50,11 @@ namespace skyline::soc::host1x {
         void DeregisterWaiter(WaiterHandle waiter);
 
         /**
+         * @brief Increments the syncpoint value, waking any waiters whose threshold the new value reaches
+         * @param amount The amount to increment by, a 0 amount only re-notifies blocking waiters
          * @return The new value of the syncpoint after the increment
          */
-        u32 Increment();
+        u32 Increment(u32 amount = 1);
 
         /**
          * @brief Waits for the syncpoint to reach given threshold
