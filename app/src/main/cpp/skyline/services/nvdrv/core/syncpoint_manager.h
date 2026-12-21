@@ -97,6 +97,14 @@ namespace skyline::service::nvdrv::core {
         u32 ReadSyncpointMinValue(u32 id);
 
         /**
+         * @brief Reads the bookkeeping maximum of a syncpoint without requiring it to be reserved, for diagnostics
+         * @note Invalid ids return 0 rather than throwing so callers can log before validating
+         */
+        u32 PeekSyncpointMaxValue(u32 id) {
+            return id < syncpoints.size() ? syncpoints.at(id).counterMax.load() : 0;
+        }
+
+        /**
          * @brief Synchronises the minimum value of the syncpoint to with the GPU
          * @return The new minimum value of the syncpoint
          */

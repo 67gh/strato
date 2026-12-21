@@ -68,11 +68,14 @@ namespace skyline::service::nvdrv::device::nvhost {
     }
 
     PosixResult Ctrl::SyncpointWaitEventImpl(In<Fence> fence, In<i32> timeout, InOut<SyncpointEventValue> value, bool allocate) {
-        LOGD("fence: ( id: {}, threshold: {} ), timeout: {}, value: {}, allocate: {}",
-                            fence.id, fence.threshold, timeout, value.val, allocate);
-
         if (fence.id >= soc::host1x::SyncpointCount)
             return PosixResult::InvalidArgument;
+
+        // The host counter is what registered waiters actually observe, log it alongside the bookkeeping
+        // maximum so diagnostics can show directly whether the counter lags the threshold or not
+        LOGD("fence: ( id: {}, threshold: {} ), timeout: {}, value: {}, allocate: {}, host: {}, max: {}",
+                            fence.id, fence.threshold, timeout, value.val, allocate,
+                            state.soc->host1x.syncpoints.at(fence.id).host.Load(), core.syncpointManager.PeekSyncpointMaxValue(fence.id));
 
         // No need to wait since syncpoints start at 0
         if (fence.threshold == 0) {

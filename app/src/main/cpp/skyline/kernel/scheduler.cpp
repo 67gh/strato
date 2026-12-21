@@ -24,6 +24,7 @@ namespace skyline::kernel {
             const auto &state{*reinterpret_cast<nce::ThreadContext *>(*tls)->state};
             if (signal == PreemptionSignal)
                 state.thread->isPreempted = false;
+            // Rotate tolerates stale signals by logging and skipping, it cannot throw here
             state.scheduler->Rotate(false);
             YieldPending = false;
             state.scheduler->WaitSchedule();
@@ -203,9 +204,13 @@ namespace skyline::kernel {
             thread->scheduleCondition.wait(lock, wakeFunction);
         }
 
-        if (thread->priority == core->preemptionPriority)
-            // If the thread needs to be preempted then arm its preemption timer
-            thread->ArmPreemptionTimer(PreemptiveTimeslice);
+        // Arm the preemption timer for every scheduled thread, not just the core's preemption priority:
+        // a cooperative thread spinning in guest code without syscalls would otherwise monopolise its core
+        // forever, starving affinity-pinned waiters queued behind it (TotK's boot softlock of 2026-12-21,
+        // where a file-loading thread finished its service call and then never got scheduled again).
+        // The timer runs on thread CPU time, so blocked threads never accumulate it, and rotating a thread
+        // that is alone on its core is a no-op as it remains the queue's only entry.
+        thread->ArmPreemptionTimer(PreemptiveTimeslice);
 
         thread->timesliceStart = util::GetTimeTicks();
     }
@@ -227,8 +232,8 @@ namespace skyline::kernel {
             }
             return !core->queue.empty() && core->queue.front() == thread;
         })) {
-            if (thread->priority == core->preemptionPriority)
-                thread->ArmPreemptionTimer(PreemptiveTimeslice);
+            // Preemption is uniform now, see WaitSchedule
+            thread->ArmPreemptionTimer(PreemptiveTimeslice);
 
             thread->timesliceStart = util::GetTimeTicks();
 
@@ -254,7 +259,13 @@ namespace skyline::kernel {
             if (front != thread)
                 front->scheduleCondition.notify_one(); // If we aren't at the front of the queue, only then should we wake the thread at the front up
         } else if (!thread->forceYield) {
-            throw exception("T{} called Rotate while not being in C{}'s queue", thread->id, thread->coreId);
+            // The thread is neither at the head of its core's queue nor force yielded: this happens with stale or
+            // duplicate scheduling signals (e.g. the preemption timer racing a forced yield from InsertThread), and
+            // it becomes more frequent now that every thread is preemptible. Rotating here would corrupt the queue
+            // order and throwing would be fatal, since Rotate is also reached from signal handlers and the
+            // YieldPending loops. Log and skip instead, the thread is scheduled once it reaches the head.
+            LOGE("T{} called Rotate while not being in C{}'s queue, ignoring", thread->id, thread->coreId);
+            return;
         }
 
         thread->averageTimeslice = scheduler_detail::UpdateAverage(thread->averageTimeslice, thread->timesliceStart, util::GetTimeTicks());
@@ -310,12 +321,9 @@ namespace skyline::kernel {
             // Alternatively, if it's currently running then we'd just want to yield if there's a higher priority thread to run instead
             if (nextIt != core->queue.end() && (*nextIt)->priority < thread->priority) {
                 YieldThread(thread);
-            } else if (!thread->isPreempted && thread->priority == core->preemptionPriority) {
-                // If the thread needs to be preempted due to its new priority then arm its preemption timer
+            } else if (!thread->isPreempted) {
+                // Preemption is uniform now, a running thread keeps its timer armed regardless of priority
                 thread->ArmPreemptionTimer(PreemptiveTimeslice);
-            } else if (thread->isPreempted && thread->priority != core->preemptionPriority) {
-                // If the thread no longer needs to be preempted due to its new priority then disarm its preemption timer
-                thread->DisarmPreemptionTimer();
             }
         } else if (thread->priority < (*std::prev(currentIt))->priority || (nextIt != core->queue.end() && thread->priority > (*nextIt)->priority)) {
             // If the thread is in the queue and it's position is affected by the priority change then need to remove and re-insert the thread

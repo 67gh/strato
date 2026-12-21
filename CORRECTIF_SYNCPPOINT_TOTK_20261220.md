@@ -123,6 +123,79 @@ compilation Gradle/NDK et le test en jeu restent à faire sur la machine de buil
    invitée ne reste à CPU élevé sans appels natifs, et rejouer l'analyse
    `hang_snapshot.json` (piles invités du watchdog).
 
+## Addendum — sessions du 21 décembre 2026 (TotK + DBZ Sparking! ZERO)
+
+Nouvel export groupé (`diagnostics-74da1717-….zip`) : deux sessions du 21/12/2026 sur
+**Samsung SM-G991U1 (Snapdragon 888, Adreno 660), pilote Turnip « PurpleVK T22-hotfix »,
+Vulkan 1.4.325** — appareil différent des sessions Mali précédentes.
+
+### Constat principal : l'APK testé ne contenait pas le correctif
+
+Preuves (fingerprint de build) :
+
+1. `emulation.log` de TotK contient `* ASTC Support: 11111111111111` — la ligne n'existe
+   que depuis le commit ASTC `b1641bf4` (20/12 20:47). Le build inclut donc ce commit.
+2. Session DBZ : gel sur l'attente du syncpoint 1 ≥ 23195 avec **enregistrement effectif
+   d'un waiter KEvent** (`Waiting on syncpoint event: 0 with fence: (1, 23195)` à
+   75,85/75,95 s). Or avec le correctif, le compteur hôte (≈ 37 000 = 22 103 incréments
+   3D + ≈ 15 700 incréments de valeur sur 7 502 soumissions) dépassait largement 23195
+   et la formule `HasSyncpointExpired` (A < T < B, soustraction non-signée) aurait rendu
+   `Success` immédiatement, **sans enregistrement**. L'enregistrement observé impose
+   `counterMax < host < threshold`, soit exactement le régime « incréments 3D seuls »
+   d'avant correctif (22 103 < 23 195). Le build testé **exclut** `48da61e4`.
+3. Les chemins de build dans les journaux (`/home/runner/work/strato/…`) indiquent une
+   compilation GitHub Actions : l'APK installé a été produit entre les deux commits.
+
+### TotK (nouvelle session) : progrès + nouveau gel
+
+- Le correctif ASTC + l'état de jeu différent ont porté TotK bien au-delà de l'ancien
+  blocage : rendu dès 11 s, **30 fps stables de 58 à 120 s** (l'ancien gel à 2353 au
+  chargement n'apparaît plus — mais sans le correctif syncpoint, ce progrès vient
+  d'ailleurs : voir ci-dessous).
+- Nouveau gel à t≈119,4 s : vague synchrone `WaitForAddress` (T1, T3, T5, T7, T8, T23,
+  T25, T41, T44, T46-T52, T54, T55 — valeurs=1, timeout infini), T15/16/17 en
+  `ArbitrateLock` derrière les mutex possédés par T23/T24 (eux-mêmes bloqués), et
+  **T48 en spin JIT à 95 %** sur le drapeau invité 0x1A05C05800 (demi-mot bas = 0,
+  pile identique aux trois échantillons du watchdog et à la session du 30/11).
+- GPFIFO inerte (pile hôte = attente normale, `active: []`, cycles 8821 soumis = 8821
+  complétés) : tout le travail GPU soumis a été traité. Les adresses attendues ne sont
+  **mappées nulle part côté GPU** (gpu_mappings.json) : les signaux manquants viennent
+  exclusivement de threads invités (SignalToAddress), jamais d'une libération de
+  sémaphore GPU.
+- Lecture importante : le thread principal sondait les syncpoints 8243→8252
+  (timeout 0) juste avant le gel, alors que le compteur hôte (sans correctif) était à
+  ≈ 7 779 (851 visibles + 6 928 supprimés par rate limiting) — **inatteignable**. Le
+  gel « job-land » est très probablement en aval de ce retard de syncpoints : avec le
+  correctif, les polls eussent réussi et la boucle de trames aurait pu poursuivre.
+  À reconfirmer avec un build corrigé.
+
+### DBZ Sparking! ZERO : même cause racine que l'ancien gel TotK
+
+Gel à t≈76 s sur l'attente syncpoint 1 ≥ 23195 (HOS-25, waiter enregistré puis
+bloqué), GPFIFO inerte, derniers submits `incrementWithValue` ≈ 76,3 s. Arithmétique
+des incréments (346+21 757 incréments 3D ; 345+7 157 soumissions × seuil ≈ 2) : sans
+correctif le compteur hôte plafonne à ≈ 22 103 < 23 195 — gel exact. **Ce gel devrait
+disparaître avec `48da61e4`.**
+
+### Diagnostic ajouté (non commité au 21/12/2026)
+
+`SyncpointWaitEventImpl` journalise désormais le compteur hôte réel et le maximum de
+comptabilité avec chaque attente (`host: {}, max: {}`), le garde d'identifiant étant
+prévalué pour ne rien changer au comportement. `SyncpointManager::PeekSyncpointMaxValue`
+(lit sans exiger de réservation, 0 sur identifiant invalide) a été ajouté pour cela.
+Les prochains exports permettront de lire directement tout retard compteur/seuil.
+
+### Action requise
+
+1. **Recompiler/pusher l'APK depuis master (≥ `48da61e4`)** — les sessions testées
+   tournaient sans le correctif syncpoint.
+2. Rejouer TotK (chargement puis la zone où il gelait) et DBZ ; exporter à nouveau les
+   diagnostics en cas de gel.
+3. Si TotK gèle encore en « job-land » avec le correctif : les nouvelles lignes
+   `host: {}`/`max: {}` diront si un retard de syncpoint subsiste ; sinon l'enquête
+   portera sur le drapeau 0x1A05C05800 (qui le pose, et quel thread invité est censé
+   réveiller T48).
+
 ## Pistes secondaires (non corrigées ici)
 
 - `madvise(MADV_REMOVE)` échoue en « Permission denied » sur le backing du VMM
