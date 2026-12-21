@@ -44,7 +44,10 @@ namespace {
     std::array<Entry,TraceCapacity> traceQueue{};
     size_t traceHead{},traceCount{},traceBytes{};
     std::atomic<Id> traceDrops{},traceWritten{},traceIoErrors{},traceBudgetDrops{},threadSnapshotFailures{},traceStatusFailures{};
-    bool traceEnabled{true};
+    std::atomic<bool> traceEnabled{true};
+    bool traceRequested{true};
+    std::atomic<bool> traceBudgetExhausted{false};
+    bool traceStatusWritten{};
     void DrainTrace() noexcept;
     void SnapshotThreads() noexcept;
     std::array<Entry, Capacity> ring{};
@@ -119,28 +122,43 @@ namespace {
     }
     void DrainTrace() noexcept {
         try {
-            std::vector<Entry> batch(TraceCapacity);
-            if(ringLock.test_and_set(std::memory_order_acquire))return;
-            const auto n=traceCount;
-            for(size_t i=0;i<n;++i)batch[i]=traceQueue[(traceHead+i)%TraceCapacity];
-            traceHead=(traceHead+n)%TraceCapacity;traceCount=0;
-            ringLock.clear(std::memory_order_release);batch.resize(n);
-            std::string text;
-            size_t accepted{};
-            for(const auto &e:batch){
-                std::ostringstream line;SerializeEntry(line,e);auto value=line.str();
-                if(value.size()>TraceBudget-traceBytes-text.size()){++traceBudgetDrops;continue;}
-                text+=value;++accepted;
-            }
-            if(!text.empty()) {
-                std::ofstream out(OutputPath("session_trace.jsonl",{}),std::ios::app|std::ios::binary);
-                out.write(text.data(),static_cast<std::streamsize>(text.size()));out.close();
-                // Count attempted bytes too: never exceed budget after a partial disk write.
-                traceBytes+=text.size();
-                if(out)traceWritten+=accepted;else traceIoErrors+=accepted;
+            const bool active{traceEnabled.load(std::memory_order_relaxed)};
+            if(!active && traceStatusWritten) return;
+            if(active) {
+                std::vector<Entry> batch(TraceCapacity);
+                if(ringLock.test_and_set(std::memory_order_acquire))return;
+                const auto n=traceCount;
+                for(size_t i=0;i<n;++i)batch[i]=traceQueue[(traceHead+i)%TraceCapacity];
+                traceHead=(traceHead+n)%TraceCapacity;traceCount=0;
+                ringLock.clear(std::memory_order_release);batch.resize(n);
+                std::string text;
+                size_t accepted{};
+                bool exhausted{};
+                for(const auto &e:batch){
+                    if(traceBytes>=TraceBudget){++traceBudgetDrops;exhausted=true;break;}
+                    std::ostringstream line;SerializeEntry(line,e);auto value=line.str();
+                    if(value.size()>TraceBudget-traceBytes-text.size()){++traceBudgetDrops;exhausted=true;break;}
+                    text+=value;++accepted;
+                }
+                if(exhausted) {
+                    // Stop collecting trace events once the 32 MiB startup budget is reached:
+                    // keeping the instrumentation active for the whole session slowed gameplay
+                    // down and made the pump format events that could never be written.
+                    traceBudgetExhausted.store(true, std::memory_order_relaxed);
+                    traceEnabled.store(false, std::memory_order_release);
+                }
+                if(!text.empty()) {
+                    std::ofstream out(OutputPath("session_trace.jsonl",{}),std::ios::app|std::ios::binary);
+                    out.write(text.data(),static_cast<std::streamsize>(text.size()));out.close();
+                    // Count attempted bytes too: never exceed budget after a partial disk write.
+                    traceBytes+=text.size();
+                    if(out)traceWritten+=accepted;else traceIoErrors+=accepted;
+                }
             }
             std::ostringstream status;
-            status<<"{\"schema_version\":1,\"enabled\":"<<(traceEnabled?"true":"false")
+            status<<"{\"schema_version\":1,\"enabled\":"<<(traceRequested?"true":"false")
+                  <<",\"active\":"<<(traceEnabled.load(std::memory_order_relaxed)?"true":"false")
+                  <<",\"budget_exhausted\":"<<(traceBudgetExhausted.load(std::memory_order_relaxed)?"true":"false")
                   <<",\"queued_capacity\":"<<TraceCapacity<<",\"budget_bytes\":"<<TraceBudget
                   <<",\"attempted_bytes\":"<<traceBytes<<",\"written_events\":"<<traceWritten.load()
                   <<",\"thread_snapshot_failures\":"<<threadSnapshotFailures.load()<<",\"status_write_failures\":"<<traceStatusFailures.load()
@@ -149,6 +167,7 @@ namespace {
                   <<",\"known_loss\":"<<((traceDrops||dropped||traceBudgetDrops||traceIoErrors)?"true":"false")
                   <<",\"scope\":\"instrumented native dispatch only; not every C++ call or guest instruction; undrained tail may be lost on abrupt process death; 250ms is a nominal drain interval\"}";
             if(!WriteJson("session_trace_status.json",status.str()))++traceStatusFailures;
+            traceStatusWritten=true;
         } catch (...) {++traceIoErrors;}
     }
     std::string ProcText(Id tid,const char *file) {
@@ -236,7 +255,7 @@ void RecordDuration(Timing kind, Id ns) noexcept {
     unsigned bucket=0;for(Id v=ns;v>1 && bucket<63;v>>=1)++bucket;
     auto &h=histograms[index];++h.buckets[bucket];h.sum.fetch_add(ns,std::memory_order_relaxed);++h.samples;
 }
-bool SessionTraceEnabled() noexcept { return RecorderEnabled() && traceEnabled; }
+bool SessionTraceEnabled() noexcept { return RecorderEnabled() && traceEnabled.load(std::memory_order_relaxed); }
 void GuestThread(Id guest,Id handle,bool exited) noexcept {
     if(!RecorderEnabled())return;
     activities.Guest(static_cast<Id>(syscall(SYS_gettid)),guest,handle,Now(),exited);
@@ -269,7 +288,7 @@ void Event(std::string_view kind, Id resource, Id address, Id size, std::string_
     e.sequence = ++total;e.ns = Now();e.tid = static_cast<Id>(syscall(SYS_gettid));e.frame = frames.load();
     e.operation = correlation.operation;e.submission = correlation.submission;e.pipeline = correlation.pipeline;
     e.resource = resource;e.address = address;e.size = size;Copy(e.kind,kind);Copy(e.text,text);
-    if(traceEnabled) {
+    if(traceEnabled.load(std::memory_order_relaxed)) {
         if(traceCount<traceQueue.size()) {
             traceQueue[(traceHead+traceCount)%TraceCapacity]=e;++traceCount;
         } else ++traceDrops;
@@ -419,7 +438,7 @@ bool FlushRecorder(std::string_view reason) noexcept {
 void InitializeRecorder() noexcept {
     // Called before emulation workers start; the session directory is immutable afterwards.
     pump.Stop();
-    activities.Reset();cpuSamples={};traceHead=traceCount=traceBytes=0;traceDrops=traceWritten=traceIoErrors=traceBudgetDrops=threadSnapshotFailures=traceStatusFailures=0;traceEnabled=true;
+    activities.Reset();cpuSamples={};traceHead=traceCount=traceBytes=0;traceDrops=traceWritten=traceIoErrors=traceBudgetDrops=threadSnapshotFailures=traceStatusFailures=0;traceRequested=true;traceEnabled.store(true,std::memory_order_relaxed);traceBudgetExhausted.store(false,std::memory_order_relaxed);traceStatusWritten=false;
     {std::lock_guard lock(pendingMutex);pendingArtifacts.clear();pendingBytes=0;}
     lastPresent=0;for(auto &h:histograms){h.samples=0;h.sum=0;for(auto &b:h.buckets)b=0;}
     enabled=false;head=count=ipcHead=ipcCount=artifactBytes=artifactCount=0;total=dropped=captures=artifactDrops=mappingDrops=registryDrops=0;
@@ -430,11 +449,12 @@ void InitializeRecorder() noexcept {
         int requestedMode{};
         if(options>>requestedMode>>captureShaders){validationMode=std::clamp(requestedMode,0,3);shaderCapture=captureShaders!=0;}
         int requestedTrace=1;
-        if(options>>requestedTrace)traceEnabled=requestedTrace!=0;
+        if(options>>requestedTrace)traceRequested=requestedTrace!=0;
+        traceEnabled.store(traceRequested,std::memory_order_relaxed);
         {std::ofstream trace(OutputPath("session_trace.jsonl",{}),std::ios::trunc);}
         enabled=!OutputPath("flight_recorder.jsonl",{}).empty();
         Feature("thread_activity","256 thread identities; 8 nested native activities; separate snapshot every second; lost updates invalidate certainty; normal waits are not deadlocks");
-        Feature("session_trace",traceEnabled?"enabled from native JNI entry; 16384 queued events; async 250ms drain; first 32 MiB preserved; newest events in flight_recorder; losses counted; no guest instruction or every C++ function tracing":"disabled via third diagnostic_options.cfg integer");
+        Feature("session_trace",traceRequested?"enabled from native JNI entry; 16384 queued events; async 250ms drain; first 32 MiB preserved, then tracing stops to avoid session-wide overhead; newest events in flight_recorder; losses counted; no guest instruction or every C++ function tracing":"disabled via third diagnostic_options.cfg integer");
         Feature("recorder","active; separate bounded rings: 8192 general and 2048 IPC events; nonblocking producers; dropped counts explicit");
         Feature("mapping","incremental mapped-region registry; holes are absent ranges; dropped updates invalidate completeness");
         Feature("unsupported","active; explicit IPC/compute/texel hooks plus observed logs; bounded 512 distinct entries");
