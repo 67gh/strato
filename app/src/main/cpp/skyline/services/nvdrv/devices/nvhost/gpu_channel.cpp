@@ -115,8 +115,8 @@ namespace skyline::service::nvdrv::device::nvhost {
 
         fence.id = channelSyncpoint;
 
-        const u32 pushBufferIncrement{flags.fenceIncrement ? 2 : 0};
-        const u32 valueIncrement{flags.incrementWithValue ? fence.threshold : 0};
+        const u32 pushBufferIncrement{flags.fenceIncrement ? 2u : 0u};
+        const u32 valueIncrement{flags.incrementWithValue ? fence.threshold : 0u};
         fence.threshold = core.syncpointManager.IncrementSyncpointMaxExt(channelSyncpoint, pushBufferIncrement + valueIncrement);
 
         // incrementWithValue is a driver-side increment applied when the job is queued rather than a pushbuffer command,
