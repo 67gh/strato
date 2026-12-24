@@ -77,11 +77,6 @@ namespace skyline {
              */
             void PinThreadForUserPreemption(const std::shared_ptr<type::KThread> &thread);
 
-            /**
-             * @brief Trigger a thread to yield via a signal or on SVC exit if it is the current thread
-             */
-            void YieldThread(const std::shared_ptr<type::KThread> &thread);
-
           public:
             static constexpr std::chrono::milliseconds PreemptiveTimeslice{10}; //!< The duration of time a preemptive thread can run before yielding
             inline static int YieldSignal{SIGRTMIN}; //!< The signal used to cause a non-cooperative yield in running threads (41)
@@ -136,6 +131,11 @@ namespace skyline {
              * @return True if the current thread was kept running (pinned), false if a normal schedule should proceed
              */
             bool TryPinCurrentThreadForPreemption();
+
+            /**
+             * @brief Trigger a thread to yield via a signal or on SVC exit if it is the current thread
+             */
+            void YieldThread(const std::shared_ptr<type::KThread> &thread);
 
             /**
              * @brief Rotates the calling thread's resident core queue, if it's at the front of it
