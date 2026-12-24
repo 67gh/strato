@@ -369,6 +369,61 @@ static void UserPreemptionPinning() {
         assert(*std::next(scheduler.cores[0].queue.begin()) == t5);
         state.thread.reset();
     }
+
+    {
+        // Observed diagnostic ordering: T48 is running at the head of C1 while T5 (displaced by an
+        // earlier InsertThread) is still executing guest code with preemption disabled. T5's preemption
+        // signal pins it and splices it ahead of T48; T48 must be force-yielded instead of silently
+        // running off-head until its next signal makes it call Rotate with a queue it no longer owns.
+        DeviceState state;
+        Scheduler scheduler(state);
+        auto t5 = makeThread(5, 48);
+        auto t48 = makeThread(48, 44);
+        t5->tls = tls.data();
+        *reinterpret_cast<u16 *>(tls.data() + 0x100) = 1; // DisableCounter
+        *reinterpret_cast<u16 *>(tls.data() + 0x102) = 0;
+        scheduler.cores[1].queue = {t48, t5};
+        t48->coreId = 1;
+        t5->coreId = 1;
+        state.thread = t5;
+
+        assert(scheduler.TryPinCurrentThreadForPreemption());
+        assert(t5->isUserPinned && t5->priority == -1);
+        assert(scheduler.cores[1].queue.front() == t5);
+        assert(*std::next(scheduler.cores[1].queue.begin()) == t48);
+        assert(!t5->forceYield && !t5->pendingYield);
+        assert(t48->forceYield && t48->pendingYield);
+
+        // T48 handles the forced-yield signal while off-head: it must not rotate/corrupt the queue,
+        // and must clear both yield flags so future yields on T48 are not suppressed.
+        state.thread = t48;
+        t48->isPreempted = true;
+        scheduler.Rotate(false);
+        assert(scheduler.cores[1].queue.front() == t5);
+        assert(*std::next(scheduler.cores[1].queue.begin()) == t48);
+        assert(!t48->forceYield && !t48->pendingYield && !t48->isPreempted);
+
+        // A stale/duplicate signal arriving when T48 has no forceYield must also leave the queue intact
+        // and clear pendingYield rather than keeping the thread permanently "yield pending".
+        t48->pendingYield = true;
+        t48->isPreempted = true;
+        scheduler.Rotate(false);
+        assert(scheduler.cores[1].queue.front() == t5);
+        assert(*std::next(scheduler.cores[1].queue.begin()) == t48);
+        assert(!t48->pendingYield && !t48->isPreempted);
+
+        t5->ClearUserInterruptFlag();
+        t5->UnpinUserPreemption();
+        t5->priority = t5->basePriority.load();
+        state.thread = t5;
+        scheduler.UpdatePriority(t5);
+        assert(Scheduler::YieldPending);
+        scheduler.Rotate(false);
+        Scheduler::YieldPending = false;
+        assert(scheduler.cores[1].queue.front() == t48);
+        assert(*std::next(scheduler.cores[1].queue.begin()) == t5);
+        state.thread.reset();
+    }
     std::cout << "PASS production user preemption pinning: DisableCounter, InterruptFlag, reorder, SVC 0x36 yield\n";
 }
 

@@ -113,8 +113,16 @@ namespace skyline::kernel {
         }
 
         thread->PinForUserPreemption(pinnedPriority);
-        if (it != core->queue.begin())
+        if (it != core->queue.begin()) {
+            // The pinned thread was displaced behind the core's head (for example by InsertThread while it
+            // was still finishing guest code). Since it now runs at the head of the queue, force the old
+            // head to yield as well: otherwise it keeps running guest code while not being at the head,
+            // and its next preemption/yield signal reaches Rotate with a queue it no longer owns.
+            auto displaced{core->queue.front()};
             core->queue.splice(core->queue.begin(), core->queue, it);
+            displaced->forceYield = true;
+            YieldThread(displaced);
+        }
 
         thread->forceYield = false;
         thread->pendingYield = false;
@@ -311,6 +319,10 @@ namespace skyline::kernel {
             // order and throwing would be fatal, since Rotate is also reached from signal handlers and the
             // YieldPending loops. Log and skip instead, the thread is scheduled once it reaches the head.
             LOGE("T{} called Rotate while not being in C{}'s queue, ignoring", thread->id, thread->coreId);
+            // Clear the per-thread yield state so a later legitimate yield isn't suppressed by a stale
+            // pendingYield flag, and stop the timer that produced this signal.
+            thread->DisarmPreemptionTimer();
+            thread->pendingYield = false;
             return;
         }
 
