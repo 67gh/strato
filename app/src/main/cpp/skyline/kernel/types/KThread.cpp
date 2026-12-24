@@ -296,7 +296,7 @@ namespace skyline::kernel::type {
             previous.push_back(thread->priority.load());
         for (size_t i{}; i < prefixSize; ++i) {
             auto &thread{chain[i]};
-            i8 effective{thread->basePriority.load()};
+            i8 effective{thread->isUserPinned ? thread->userPinnedPriority.load() : thread->basePriority.load()};
             for (const auto &waiter : thread->waiters)
                 effective = std::min(effective, waiter->priority.load());
             thread->priority = effective;
@@ -304,10 +304,11 @@ namespace skyline::kernel::type {
         if (current) {
             // A guest deadlock must not cause an endless host traversal. Recompute
             // the cycle from base priorities and external donations, not stale PI.
-            i8 effective{chain[cycleStart]->basePriority.load()};
+            i8 effective{chain[cycleStart]->isUserPinned ? chain[cycleStart]->userPinnedPriority.load() : chain[cycleStart]->basePriority.load()};
             auto cycleBegin{chain.begin() + static_cast<std::ptrdiff_t>(cycleStart)};
             for (auto it{cycleBegin}; it != chain.end(); ++it) {
-                effective = std::min(effective, (*it)->basePriority.load());
+                const i8 basePriority{(*it)->isUserPinned ? (*it)->userPinnedPriority.load() : (*it)->basePriority.load()};
+                effective = std::min(effective, basePriority);
                 for (const auto &waiter : (*it)->waiters)
                     if (std::find(cycleBegin, chain.end(), waiter) == chain.end())
                         effective = std::min(effective, waiter->priority.load());

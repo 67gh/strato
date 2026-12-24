@@ -1343,6 +1343,20 @@ namespace skyline::kernel::svc {
         ctx.w0 = result;
     }
 
+    void SynchronizePreemptionState(const DeviceState &state, SvcContext &ctx) {
+        auto thread{state.thread};
+        if (thread->isUserPinned) {
+            LOGD("Synchronizing preemption state for thread #{}", thread->id);
+            thread->ClearUserInterruptFlag();
+            thread->UnpinUserPreemption();
+            thread->UpdatePriorityInheritance();
+            // The preemption which was deferred while userland had preemption disabled is now delivered
+            state.scheduler->YieldThread(thread);
+        }
+
+        ctx.w0 = Result{};
+    }
+
     #define SVC_NONE SvcDescriptor{} //!< A macro with a placeholder value for the SVC not being implemented or not existing
     #define SVC_STRINGIFY(name) #name
     #define SVC_ENTRY(function) SvcDescriptor{function, SVC_STRINGIFY(Svc ## function)} //!< A macro which automatically stringifies the function name as the name to prevent pointless duplication
@@ -1402,7 +1416,7 @@ namespace skyline::kernel::svc {
         SVC_ENTRY(GetThreadContext3), // 0x33
         SVC_ENTRY(WaitForAddress), // 0x34
         SVC_ENTRY(SignalToAddress), // 0x35
-        SVC_NONE, // 0x36
+        SVC_ENTRY(SynchronizePreemptionState), // 0x36
         SVC_NONE, // 0x37
         SVC_NONE, // 0x38
         SVC_NONE, // 0x39

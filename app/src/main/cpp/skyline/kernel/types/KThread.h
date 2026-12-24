@@ -4,6 +4,7 @@
 #pragma once
 
 #include <csetjmp>
+#include <algorithm>
 #include <condition_variable>
 #include <nce/guest.h>
 #include <kernel/scheduler.h>
@@ -62,6 +63,65 @@ namespace skyline {
             bool isPreempted{}; //!< If the preemption timer has been armed and will fire
             bool pendingYield{}; //!< If the thread has been yielded and hasn't been acted upon it yet
             bool forceYield{}; //!< If the thread has been forcefully yielded by another thread
+            std::atomic<bool> isUserPinned{}; //!< If the thread is pinned because the guest entered a critical section (ThreadLocalRegion::DisableCounter != 0)
+            std::atomic<i8> userPinnedPriority{}; //!< The effective priority while the thread is pinned for a userland critical section
+
+            static constexpr size_t TlrDisableCounterOffset{0x100}; //!< Offset of ThreadLocalRegion::DisableCounter
+            static constexpr size_t TlrInterruptFlagOffset{0x102}; //!< Offset of ThreadLocalRegion::InterruptFlag
+
+            /**
+             * @return The guest's ThreadLocalRegion::DisableCounter, non-zero while preemption is disabled by userland
+             */
+            u16 GetUserDisableCount() const {
+                if (const auto *tls{ctx.tpidrroEl0})
+                    return *reinterpret_cast<volatile const u16 *>(tls + TlrDisableCounterOffset);
+                return 0;
+            }
+
+            /**
+             * @return The guest's ThreadLocalRegion::InterruptFlag
+             */
+            u16 GetUserInterruptFlag() const {
+                if (const auto *tls{ctx.tpidrroEl0})
+                    return *reinterpret_cast<volatile const u16 *>(tls + TlrInterruptFlagOffset);
+                return 0;
+            }
+
+            /**
+             * @brief Marks the guest's ThreadLocalRegion::InterruptFlag as set, reporting a deferred preemption
+             */
+            void SetUserInterruptFlag() const {
+                if (auto *tls{ctx.tpidrroEl0})
+                    *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 1;
+            }
+
+            /**
+             * @brief Clears the guest's ThreadLocalRegion::InterruptFlag, called when unpinning
+             */
+            void ClearUserInterruptFlag() const {
+                if (auto *tls{ctx.tpidrroEl0})
+                    *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 0;
+            }
+
+            /**
+             * @brief Pins the thread above every process priority while it holds a userland critical section
+             * @param pinnedPriority The priority to use while pinned (just above the highest process priority)
+             * @note The base priority is left untouched, it is restored as the effective priority on unpinning; priority inheritance can still donate an even higher priority
+             */
+            void PinForUserPreemption(i8 pinnedPriority) {
+                if (isUserPinned)
+                    return;
+                userPinnedPriority = pinnedPriority;
+                isUserPinned = true;
+                priority = static_cast<i8>(std::min(priority.load(), pinnedPriority));
+            }
+
+            /**
+             * @brief Unpins the thread; the caller must recompute its effective priority (UpdatePriorityInheritance)
+             */
+            void UnpinUserPreemption() {
+                isUserPinned = false;
+            }
 
             std::recursive_mutex &waiterMutex; //!< Parent process wait-graph lock, shared by all its threads
             u32 *waitMutex{}; //!< The key of the mutex which this thread is waiting on

@@ -50,7 +50,7 @@ for name in ['ClearHandleTable', 'MutexLock', 'MutexUnlock', 'ConditionVariableW
 methods.append(block(sources['kernel/types/KThread.cpp'], '    void KThread::UpdatePriorityInheritance('))
 for name, ret in [('Signal', 'void'), ('ResetSignal', 'bool')]:
     methods.append(block(sources['kernel/types/KSyncObject.cpp'], f'    {ret} KSyncObject::{name}('))
-svcs = '\n'.join(block(sources['kernel/svc.cpp'], '    void ' + name + '(') for name in ['ResetSignal', 'ClearEvent', 'WaitSynchronization', 'SetThreadPriority', 'GetThreadId'])
+svcs = '\n'.join(block(sources['kernel/svc.cpp'], '    void ' + name + '(') for name in ['ResetSignal', 'ClearEvent', 'WaitSynchronization', 'SetThreadPriority', 'GetThreadId', 'SynchronizePreemptionState'])
 nce = sources['nce.cpp']
 start = nce.index('                try {\n                    (svc.function)')
 dispatch = block(nce[start:], '                try {') + ' ' + block(nce[start:], 'catch (const kernel::type::InvalidHandleException &e)')

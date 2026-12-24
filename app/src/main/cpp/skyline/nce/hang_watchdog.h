@@ -228,9 +228,10 @@ namespace skyline::nce {
             // The caller owns the thread through the process thread list.
             // Only immutable identity and atomic priorities are sampled here.
             // Mutable wait owners/lists must not be dereferenced without their locks.
-            return fmt::format("T{:<3} handle 0x{:X} prio {}/{} | host {} | wait details: see locked scheduler/waiter snapshots",
+            return fmt::format("T{:<3} handle 0x{:X} prio {}/{} pinned {} tlr {}/{} | host {} | wait details: see locked scheduler/waiter snapshots",
                                thread->id, thread->handle, static_cast<int>(thread->priority.load()),
-                               static_cast<int>(thread->basePriority.load()), host.empty() ? "?" : host);
+                               static_cast<int>(thread->basePriority.load()), thread->isUserPinned.load() ? 1 : 0,
+                               thread->GetUserDisableCount(), thread->GetUserInterruptFlag(), host.empty() ? "?" : host);
         }
 
         /**

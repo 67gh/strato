@@ -19,7 +19,7 @@ source=r"""
 #include <vector>
 #include <fmt/format.h>
 struct DeviceState {}; // Deliberately no loader: formatting must not access it.
-namespace kernel::type {struct KThread {unsigned id=7,handle=42;std::atomic<int>priority{3},basePriority{4};};}
+namespace kernel::type {struct KThread {unsigned id=7,handle=42;std::atomic<int>priority{3},basePriority{4};std::atomic<bool>isUserPinned{};unsigned GetUserDisableCount()const{return 0;}unsigned GetUserInterruptFlag()const{return 0;};};}
 """+extract('static std::string Symbolize(')+'\n'+extract('static std::string DescribeThread(')+r"""
 int main(){
  DeviceState state;
@@ -49,7 +49,7 @@ struct ucontext {struct {u64 pc{},sp{},regs[31]{};}uc_mcontext;};
 struct siginfo {};
 namespace skyline {
 struct AsyncLogger {static void UpdateTag(){}};
-namespace kernel::type {struct KThread {unsigned id{},handle{};std::atomic<int>priority{},basePriority{};};}
+namespace kernel::type {struct KThread {unsigned id{},handle{};std::atomic<int>priority{},basePriority{};std::atomic<bool>isUserPinned{};unsigned GetUserDisableCount()const{return 0;}unsigned GetUserInterruptFlag()const{return 0;};};}
 struct Process {std::mutex threadMutex,syncWaiterMutex;std::vector<std::shared_ptr<kernel::type::KThread>>threads;std::multimap<void*,std::shared_ptr<kernel::type::KThread>>syncWaiters;};
 struct Scheduler {struct Core {std::mutex mutex;int preemptionPriority{};std::vector<std::shared_ptr<kernel::type::KThread>>queue;};std::array<Core,4>cores;std::mutex parkedMutex;std::vector<std::shared_ptr<kernel::type::KThread>>parkedQueue;};
 struct DeviceState {Process*process{};Scheduler*scheduler{};};

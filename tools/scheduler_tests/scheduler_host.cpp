@@ -27,6 +27,8 @@ using namespace std::chrono_literals;
 
 namespace skyline {
 using u64 = std::uint64_t;
+using u32 = std::uint32_t;
+using u16 = std::uint16_t;
 using u8 = std::uint8_t;
 using i8 = std::int8_t;
 // @PRODUCTION_SPIN_LOCK@
@@ -43,12 +45,38 @@ namespace type {
 struct KThread {
     size_t id{};
     std::atomic<i8> priority{46};
+    std::atomic<i8> basePriority{46};
     u8 coreId{}, idealCore{};
     std::bitset<4> affinityMask{1};
     std::recursive_mutex coreMigrationMutex;
     @SCHEDULE_CONDITION_TYPE@ scheduleCondition;
     bool isPaused{}, insertThreadOnResume{}, pendingYield{}, forceYield{}, isPreempted{};
+    std::atomic<bool> isUserPinned{};
+    std::atomic<i8> userPinnedPriority{};
+    u8 *tls{};
     u64 timesliceStart{}, averageTimeslice{};
+    static constexpr size_t TlrDisableCounterOffset{0x100}, TlrInterruptFlagOffset{0x102};
+    u16 GetUserDisableCount() const {
+        if (!tls) return 0;
+        return *reinterpret_cast<volatile const u16 *>(tls + TlrDisableCounterOffset);
+    }
+    u16 GetUserInterruptFlag() const {
+        if (!tls) return 0;
+        return *reinterpret_cast<volatile const u16 *>(tls + TlrInterruptFlagOffset);
+    }
+    void SetUserInterruptFlag() const {
+        if (tls) *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 1;
+    }
+    void ClearUserInterruptFlag() const {
+        if (tls) *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 0;
+    }
+    void PinForUserPreemption(i8 pinnedPriority) {
+        if (isUserPinned) return;
+        userPinnedPriority = pinnedPriority;
+        isUserPinned = true;
+        priority = static_cast<i8>(std::min(priority.load(), pinnedPriority));
+    }
+    void UnpinUserPreemption() { isUserPinned = false; }
     void SendSignal(int) {} // Guest/native signal delivery is outside this host test.
     void ArmPreemptionTimer(std::chrono::nanoseconds) { isPreempted = true; }
     void DisarmPreemptionTimer() { isPreempted = false; }
@@ -57,8 +85,15 @@ struct KThread {
     }
 };
 }
+struct ProcessState {
+    struct {
+        struct { i8 min{0}; } priority;
+    } threadInfo;
+};
 struct DeviceState {
     inline static thread_local std::shared_ptr<type::KThread> thread;
+    struct Npdm { ProcessState npdm; };
+    std::shared_ptr<Npdm> process{std::make_shared<Npdm>()};
 };
 struct Scheduler {
     const DeviceState &state;
@@ -83,6 +118,9 @@ struct Scheduler {
     bool TimedWaitSchedule(std::chrono::nanoseconds timeout);
     void Rotate(bool cooperative = true);
     void RemoveThread();
+    void UpdatePriority(const std::shared_ptr<type::KThread> &thread);
+    void PinThreadForUserPreemption(const std::shared_ptr<type::KThread> &thread);
+    bool TryPinCurrentThreadForPreemption();
 };
 // @PRODUCTION_METHODS@
 }
@@ -237,10 +275,108 @@ static void WakeStressAndIdleCpu() {
     std::cout << "PASS production WaitSchedule: 2000 wake handoffs and unchanged predicates\n";
 }
 
+static void UserPreemptionPinning() {
+    std::array<u8, 0x200> tls{};
+    auto makeThread = [](size_t id, i8 priority) {
+        auto thread = std::make_shared<type::KThread>();
+        thread->id = id;
+        thread->priority = priority;
+        thread->basePriority = priority;
+        return thread;
+    };
+
+    {
+        // Without DisableCounter a preemption signal takes the normal yield path.
+        DeviceState state;
+        Scheduler scheduler(state);
+        auto normal = makeThread(5, 48);
+        scheduler.cores[0].queue = {normal};
+        state.thread = normal;
+        assert(!scheduler.TryPinCurrentThreadForPreemption());
+        assert(!normal->isUserPinned && normal->priority == 48);
+        assert(scheduler.cores[0].queue.front() == normal);
+    }
+
+    {
+        // A running critical section is pinned above every process priority and its InterruptFlag is set.
+        DeviceState state;
+        Scheduler scheduler(state);
+        auto t5 = makeThread(5, 48);
+        auto t48 = makeThread(48, 44);
+        t5->tls = tls.data();
+        *reinterpret_cast<u16 *>(tls.data() + 0x100) = 1; // DisableCounter
+        scheduler.cores[0].queue = {t5};
+        state.thread = t5;
+
+        assert(scheduler.TryPinCurrentThreadForPreemption());
+        assert(t5->isUserPinned && t5->priority == -1 && t5->basePriority == 48);
+        assert(t5->GetUserInterruptFlag() == 1);
+        assert(scheduler.cores[0].queue.front() == t5);
+
+        // A higher priority thread becoming ready stays queued behind the pinned thread.
+        scheduler.InsertThread(t48);
+        assert(scheduler.cores[0].queue.size() == 2);
+        assert(scheduler.cores[0].queue.front() == t5);
+        assert(*std::next(scheduler.cores[0].queue.begin()) == t48);
+
+        // SvcSynchronizePreemptionState clears the flag, unpins, restores priority and yields to T48.
+        t5->ClearUserInterruptFlag();
+        t5->UnpinUserPreemption();
+        t5->priority = t5->basePriority.load();
+        scheduler.UpdatePriority(t5);
+        assert(Scheduler::YieldPending);
+        scheduler.Rotate(false);
+        Scheduler::YieldPending = false;
+        assert(t5->GetUserInterruptFlag() == 0 && !t5->isUserPinned && t5->priority == 48);
+        assert(scheduler.cores[0].queue.front() == t48);
+        assert(*std::next(scheduler.cores[0].queue.begin()) == t5);
+        state.thread.reset();
+    }
+
+    {
+        // Observed freeze ordering: InsertThread first displaces T5 behind T48 and force-yields it;
+        // the signal handler must then pin T5, move it back to the front, and defer preemption to T48.
+        DeviceState state;
+        Scheduler scheduler(state);
+        auto t5 = makeThread(5, 48);
+        auto t48 = makeThread(48, 44);
+        t5->tls = tls.data();
+        *reinterpret_cast<u16 *>(tls.data() + 0x100) = 1;
+        *reinterpret_cast<u16 *>(tls.data() + 0x102) = 0;
+        scheduler.cores[0].queue = {t5};
+        state.thread = t5;
+
+        scheduler.InsertThread(t48);
+        assert(scheduler.cores[0].queue.front() == t48);
+        assert(*std::next(scheduler.cores[0].queue.begin()) == t5);
+        assert(t5->forceYield);
+
+        assert(scheduler.TryPinCurrentThreadForPreemption());
+        assert(t5->isUserPinned && t5->priority == -1);
+        assert(t5->GetUserInterruptFlag() == 1);
+        assert(scheduler.cores[0].queue.front() == t5);
+        assert(*std::next(scheduler.cores[0].queue.begin()) == t48);
+        assert(!t5->forceYield && !t5->pendingYield);
+
+        t5->ClearUserInterruptFlag();
+        t5->UnpinUserPreemption();
+        t5->priority = t5->basePriority.load();
+        scheduler.UpdatePriority(t5);
+        assert(Scheduler::YieldPending);
+        scheduler.Rotate(false);
+        Scheduler::YieldPending = false;
+        assert(scheduler.cores[0].queue.front() == t48);
+        assert(*std::next(scheduler.cores[0].queue.begin()) == t5);
+        state.thread.reset();
+    }
+    std::cout << "PASS production user preemption pinning: DisableCounter, InterruptFlag, reorder, SVC 0x36 yield\n";
+}
+
 int main() {
     Timing();
     QueueSelectionAndAccounting();
     WaitsAndMigration();
     WakeStressAndIdleCpu();
+    UserPreemptionPinning();
     std::cout << "PASS all scheduler host regressions (UBSan enabled)\n";
 }

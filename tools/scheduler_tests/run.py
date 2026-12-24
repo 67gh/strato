@@ -28,7 +28,8 @@ def main():
     begin = spin.index("    class SpinLock {")
     end = spin.index("\n    };", begin) + len("\n    };")
     methods = ["GetOptimalCoreForThread", "YieldThread", "InsertThread", "MigrateToCore",
-               "WaitSchedule", "TimedWaitSchedule", "Rotate", "RemoveThread"]
+               "WaitSchedule", "TimedWaitSchedule", "Rotate", "RemoveThread", "UpdatePriority",
+               "PinThreadForUserPreemption", "TryPinCurrentThreadForPreemption"]
     template = (HERE / "scheduler_host.cpp").read_text()
     generated = template.replace("// @PRODUCTION_SPIN_LOCK@", spin[begin:end])
     generated = generated.replace("@SCHEDULE_CONDITION_TYPE@", condition_type)

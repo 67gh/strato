@@ -19,7 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-using u8=uint8_t; using u32=uint32_t; using i32=int32_t; using i8=int8_t;
+using u8=uint8_t; using u16=uint16_t; using u32=uint32_t; using i32=int32_t; using i8=int8_t;
 using i64=int64_t; using u64=uint64_t; using KHandle=u32; using Result=u32;
 using std::span;
 namespace result { constexpr Result InvalidState=1, TimedOut=2, InvalidHandle=3, InvalidCurrentMemory=4, OutOfRange=5, Cancelled=6, InvalidPriority=7; }
@@ -57,7 +57,7 @@ struct Scheduler {
     std::mutex mutex;
     std::condition_variable changed;
     std::map<type::KThread*,int> inserts;
-    std::atomic<int> removed{},waited{},timed{},priorityUpdates{};
+    std::atomic<int> removed{},waited{},timed{},priorityUpdates{},yields{};
     std::function<bool()> onTimed;
     std::function<void()> onWait;
     std::function<void(const std::shared_ptr<type::KThread>&)> onInsert;
@@ -75,6 +75,7 @@ struct Scheduler {
     }
     bool TimedWaitSchedule(std::chrono::nanoseconds){assert(CheckedMutex::depth==0);++timed;return onTimed?onTimed():false;}
     void UpdatePriority(const std::shared_ptr<type::KThread>&){++priorityUpdates;}
+    void YieldThread(const std::shared_ptr<type::KThread>&){++yields;}
     int count(const std::shared_ptr<type::KThread>& t){std::lock_guard lock(mutex);return inserts[t.get()];}
 };
 namespace type {
@@ -96,6 +97,20 @@ struct KSyncObject:KObject {
 struct KThread:KSyncObject,std::enable_shared_from_this<KThread> {
     CheckedMutex& waiterMutex;
     std::atomic<i8> basePriority{20},priority{20};
+    std::atomic<bool> isUserPinned{};
+    std::atomic<i8> userPinnedPriority{};
+    static constexpr size_t TlrDisableCounterOffset{0x100}, TlrInterruptFlagOffset{0x102};
+    u8 *tls{};
+    u16 GetUserDisableCount() const { return tls ? *reinterpret_cast<volatile const u16 *>(tls + TlrDisableCounterOffset) : 0; }
+    void SetUserInterruptFlag() const { if (tls) *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 1; }
+    void ClearUserInterruptFlag() const { if (tls) *reinterpret_cast<volatile u16 *>(tls + TlrInterruptFlagOffset) = 0; }
+    void PinForUserPreemption(i8 pinnedPriority) {
+        if (isUserPinned) return;
+        userPinnedPriority = pinnedPriority;
+        isUserPinned = true;
+        priority = static_cast<i8>(std::min(priority.load(), pinnedPriority));
+    }
+    void UnpinUserPreemption() { isUserPinned = false; }
     u32 *waitMutex{};void *waitConditionVariable{};KHandle waitTag{},handle{};size_t id{};
     std::shared_ptr<KThread> waitThread;
     std::list<std::shared_ptr<KThread>> waiters;
@@ -261,4 +276,23 @@ void handles_spin_tests(){
     spin.lock();assert(spin.try_lock());spin.unlock();bool otherAcquired=true;std::thread contender([&]{otherAcquired=spin.try_lock();if(otherAcquired)spin.unlock();});contender.join();assert(!otherAcquired);spin.unlock();
     std::cout<<"PASS 4000 concurrent handle operations, destruction outside lock, 80000 recursive increments and try_lock\n";
 }
-int main(){address_tests();condition_tests();mutex_priority_tests();svc_tests();concurrent_tests();handles_spin_tests();std::cout<<"ALL HOST TESTS PASSED (fake scheduler; not an Android validation)\n";}
+void preemption_tests(){
+    Fixture f;auto pinned=f.thread(30),waiter=f.thread(10);std::array<u8,0x200> tls{};
+    pinned->tls=tls.data();*reinterpret_cast<u16 *>(tls.data()+0x100)=1;
+    pinned->PinForUserPreemption(-1);
+    assert(pinned->isUserPinned&&pinned->priority==-1&&pinned->basePriority==30);
+    pinned->waitThread.reset();waiter->waitThread=pinned;pinned->waiters.push_back(waiter);
+    pinned->UpdatePriorityInheritance();
+    assert(pinned->priority==-1); // Pinned priority outranks inherited priority.
+    SvcContext ctx;ctx.w0=pinned->handle;ctx.w1=20;svc::SetThreadPriority(f.s,ctx);
+    assert(ctx.w0==0&&pinned->basePriority==20&&pinned->priority==-1);
+    pinned->SetUserInterruptFlag();tls[0x100]=0;
+    auto yields=f.s.scheduler->yields.load();
+    f.as(pinned,[&]{svc::SynchronizePreemptionState(f.s,ctx);});
+    assert(ctx.w0==0&&!pinned->isUserPinned&&tls[0x102]==0&&pinned->priority==10);
+    assert(f.s.scheduler->yields.load()==yields+1);
+    pinned->waiters.clear();waiter->waitThread.reset();pinned->UpdatePriorityInheritance();
+    assert(pinned->priority==20);
+    std::cout<<"PASS pinned preemption priority preservation, base priority update and SynchronizePreemptionState\n";
+}
+int main(){address_tests();condition_tests();mutex_priority_tests();svc_tests();concurrent_tests();handles_spin_tests();preemption_tests();std::cout<<"ALL HOST TESTS PASSED (fake scheduler; not an Android validation)\n";}

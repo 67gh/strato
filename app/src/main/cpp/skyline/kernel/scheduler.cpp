@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <common/signal.h>
 #include <common/trace.h>
+#include "types/KProcess.h"
 #include "types/KThread.h"
 #include "scheduler.h"
 #include "scheduler_timing.h"
@@ -24,10 +25,16 @@ namespace skyline::kernel {
             const auto &state{*reinterpret_cast<nce::ThreadContext *>(*tls)->state};
             if (signal == PreemptionSignal)
                 state.thread->isPreempted = false;
-            // Rotate tolerates stale signals by logging and skipping, it cannot throw here
-            state.scheduler->Rotate(false);
-            YieldPending = false;
-            state.scheduler->WaitSchedule();
+            if (!state.scheduler->TryPinCurrentThreadForPreemption()) {
+                // Rotate tolerates stale signals by logging and skipping, it cannot throw here
+                state.scheduler->Rotate(false);
+                YieldPending = false;
+                state.scheduler->WaitSchedule();
+            } else {
+                // The thread holds a userland critical section: keep it running and defer preemption until it
+                // calls SvcSynchronizePreemptionState, like Horizon's thread pinning.
+                YieldPending = false;
+            }
         }
         TRACE_EVENT_BEGIN("guest", "Guest");
     }
@@ -90,6 +97,45 @@ namespace skyline::kernel {
         LOGD("Load Balancing T{}: C{} (Early)", thread->id, currentCore->id);
 
         return *currentCore;
+    }
+
+    void Scheduler::PinThreadForUserPreemption(const std::shared_ptr<type::KThread> &thread) {
+        const i8 pinnedPriority{static_cast<i8>(state.process->npdm.threadInfo.priority.min - 1)};
+
+        std::scoped_lock migrationLock{thread->coreMigrationMutex};
+        auto *core{&cores.at(thread->coreId)};
+        std::unique_lock lock{core->mutex};
+
+        auto it{std::find(core->queue.begin(), core->queue.end(), thread)};
+        if (it == core->queue.end()) {
+            LOGW("Pinned T{} was not in C{}'s queue, skipping pin", thread->id, core->id);
+            return;
+        }
+
+        thread->PinForUserPreemption(pinnedPriority);
+        if (it != core->queue.begin())
+            core->queue.splice(core->queue.begin(), core->queue, it);
+
+        thread->forceYield = false;
+        thread->pendingYield = false;
+        LOGD("Pinned T{} on C{} for userland critical section (DisableCounter={}, priority {} -> {})",
+             thread->id, core->id, thread->GetUserDisableCount(), thread->basePriority.load(), thread->priority.load());
+    }
+
+    bool Scheduler::TryPinCurrentThreadForPreemption() {
+        auto &thread{state.thread};
+        if (!thread || thread->isPaused)
+            return false;
+
+        const bool disableCountSet{thread->GetUserDisableCount() != 0};
+        if (!disableCountSet && !thread->isUserPinned)
+            return false;
+
+        if (disableCountSet)
+            thread->SetUserInterruptFlag();
+        if (!thread->isUserPinned)
+            PinThreadForUserPreemption(thread);
+        return true;
     }
 
     void Scheduler::YieldThread(const std::shared_ptr<type::KThread> &thread) {
@@ -321,7 +367,7 @@ namespace skyline::kernel {
             // Alternatively, if it's currently running then we'd just want to yield if there's a higher priority thread to run instead
             if (nextIt != core->queue.end() && (*nextIt)->priority < thread->priority) {
                 YieldThread(thread);
-            } else if (!thread->isPreempted) {
+            } else if (!thread->isPreempted && !thread->isUserPinned) {
                 // Preemption is uniform now, a running thread keeps its timer armed regardless of priority
                 thread->ArmPreemptionTimer(PreemptiveTimeslice);
             }

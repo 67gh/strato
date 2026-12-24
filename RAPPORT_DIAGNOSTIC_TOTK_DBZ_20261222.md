@@ -299,3 +299,132 @@ du mot verrou lu par `HOS-3` ne sont pas dans les watchdogs.
 4. Les sessions portent `validation mode 2` alors que la couche de validation
    Vulkan est absente ; laisser le mode 0 pour éviter une configuration
    trompeuse.
+
+---
+
+# Nouveau lot du 23 décembre 2026 — gel de TotK (`diagnostic-1`) et fin de DBZ (`diagnostic-2`)
+
+Archive jointe du 23/12 extraite sans modification dans
+`/data/user/0/ai.antigem/files/usr/tmp/diag_new/` (`diagnostic-1` = TotK,
+`diagnostic-2` = DBZ).
+
+Environnement : Samsung SM-G991U1 (S21 Ultra, SM8350, 8 Go, Android 15 /
+SDK 35), Turnip T22-hotfix (`vulkan.purple.so`, Vulkan 1.4.325), Strato
+`v2026.12.21-47a6e3e31ef8-master-39cad177adc9` (commit
+`39cad177adc915fb928a53b1dfe8a6b2299af98d`, versionCode 5). Options de
+diagnostic toujours `2 1 1` (couche de validation absente, sans effet).
+
+Trace native : le correctif 32 Mio (`43f360be`) fonctionne
+(`budget_exhausted=true`, `active=false`,
+`attempted_bytes=33 554 287` pour TotK et `33 554 388` pour DBZ,
+`written_events=186 867` / `186 806`, `queue_drops=163 540` / `313 875`,
+`producer_contention_drops=81 355` / `63 444`). En revanche, 32 Mio sont
+épuisés en ~10 s de collecte (trace jusqu'à ~61 548 s, soit ~10 s après le
+début de session) : la période du gel (~64–107 s) n'est pas couverte.
+
+## 1. TotK — gel actif (`diagnostic-1`)
+
+- Session `1798051942303-24151-d793953c`, pid 24151, 23/12/2026
+  18:52:22 UTC, 115 s observées.
+- **FPS** : chargement jusqu'à ~35 s, puis ~30 FPS jusqu'à 65 s ;
+  chute à **10 FPS à 66,054 s** puis **0 FPS jusqu'à 115 s**.
+- **Processus** : CPU ~170–190 % d'un cœur en fin de capture (178,5 %),
+  107 threads hôtes, RSS ~2,47 Go. `recorder_status` : 70 047 draws,
+  1 410 dispatches, 4 772 submissions = 4 772 completions, 1 360
+  presents.
+- **`hang_snapshot.json`** : `trigger=no_completion_or_present_10s`,
+  `suspect=guest_wait_loading_or_idle`, `proven_cause=false`, 32
+  échantillons (threads hôtes endormis dans libc/futex).
+  `core 1 (preemptive from priority 59)` contient dans l'ordre
+  `T48(p44) T5(p48) T24(p51) T16(p52) T42(p53) T55(p53) T27(p54)` ; les
+  cœurs 0, 2 et 3 sont vides. T48 (handle `0xD06F`, tid 24333, p44) est
+  à ~97 % CPU en espace invité ; T5, T24, T16, T42, T55 et T27 sont à
+  0 % (`futex_wait_queue_me`) et **absents de `syncWaiters`** : ils sont
+  en file d'attente du scheduler derrière T48 sur C1.
+- **Watchdog #30 (66,058 s) → #50 (106,709 s)** : HOS-48 (tid 24333)
+  reste bloqué sur le PC `0x804E43820` pendant plus de 40 s, à 95–97 %
+  CPU, `wchan=0`. État noyau : 2 threads running (HOS-48 et
+  Sky-Watchdog), 105 sleeping. T5/T24/T16/T42/T55/T27 restent en
+  `S`/futex.
+- **Désassemblage ARM64 du SDK** :
+  - variante A (`0x804E43820`) :
+    `strh w23,[x22,#0x100]` (écriture de `ThreadLocalRegion::DisableCounter`),
+    puis `ldaxr w8,[x21]` sur le mot verrou (`X21=0x180A57A178` =
+    objet A + 0x18, valeur 1), `cbz w8,0x804E43840` ; si le mot est
+    non nul : `strh wzr,[x22,#0x100]` puis boucle (`wfe`) ;
+  - variante B (`0x804E42F44`) symétrique : `strh w19,[x28,#0x100]`,
+    `ldaxr w8,[x26]`, `cbz w8,0x804E42F64`.
+- **Objets et attentes** : A (`0x180A57A160`) et B (`0x180A58F530`)
+  sont deux nœuds adjacents d'une liste doublement chaînée
+  (`A.next = B+0x40`, `B.prev = A+0x40`), avec `+0x18 = 1` (mot verrou)
+  et `+0x28` utilisé comme clé de `WaitForAddress`/`SignalToAddress`.
+  Chronologie de fin : T27 signale `A+0x28` à 64,023808 s, T5 signale
+  `B+0x28` (`0x180A58F558`) à **64,026362 s** (dernier SVC de T5), puis
+  T48 enchaîne plusieurs SVC jusqu'à `WaitForAddress(0x180A43F938)` à
+  **64,318721 s** (réponse `InvalidState`, retour immédiat au code
+  invité) ; plus aucun SVC de T48 ensuite, et GPFIFO/DequeueBuffer
+  continuent jusqu'à ~64,417 s.
+- **Cause identifiée** : Strato n'implémentait pas la sémantique HOS de
+  `ThreadLocalRegion::DisableCounter` / `InterruptFlag` (épinglage de
+  thread et SVC `0x36 SynchronizePreemptionState`). T5 (p48) a été
+  préempté à 64,026 s alors qu'il venait d'entrer en section critique
+  utilisateur (`DisableCounter ≠ 0`), au profit de T48 (p44) qui a
+  ensuite tourné en boucle invitée sur le verrou A détenu par T5,
+  restant devant T5 dans la file de C1 et l'affamant définitivement.
+  Ce n'est ni un crash natif (`native_crash.bin` vide), ni un SVC
+  bloqué, ni un repli JIT (`nce_fallback.jsonl` : aucune défaillance).
+
+## 2. DBZ — arrêt d'activité (`diagnostic-2`)
+
+- Session `1798051868349-23189-a9601856`, pid 23189, 23/12/2026
+  18:51:08 UTC, 63 s observées.
+- **FPS** : ~29 FPS de 30 à 57 s, 9 FPS à 57 s, 21 FPS à 59 s,
+  18 FPS à 60 s, **0 FPS à 63 s**. Threads hôtes **94 → 47**, CPU
+  **24,9 %**, RSS 2,63 Go. `recorder_status` : 9 450 draws, 5 153
+  dispatches, 7 519 submissions = 7 519 completions, 780 presents.
+- `hang_snapshot.json` : même déclencheur
+  (`no_completion_or_present_10s`, `guest_wait_loading_or_idle`,
+  `proven_cause=false`, 32 échantillons), `waiters` inexploitable
+  (verrouillé, cœur 2 verrouillé), `thread_activity.json` avec
+  `lost_updates=3` et 55 threads.
+- Cette signature (effondrement du nombre de threads et du CPU, sans
+  boucle invitée à 100 %) correspond à un arrêt/retour UI de
+  l'émulation, différente du gel actif de TotK ; pas de crash natif,
+  session sans `finish` (`status=running`, `finish_reason=null`).
+
+## 3. Correctif de préemption utilisateur appliqué
+
+- `KThread` : ajout de `isUserPinned` / `userPinnedPriority` ;
+  lecture-écriture de `DisableCounter` (`tpidrro_el0 + 0x100`) et
+  `InterruptFlag` (`+0x102`) ; `PinForUserPreemption()` fixe la
+  priorité épinglée (`min - 1`, soit -1) sans modifier `basePriority` ;
+  `UnpinUserPreemption()` rétablit l'état non épinglé ;
+  `UpdatePriorityInheritance()` utilise la priorité épinglée tant que
+  le thread est épinglé (une donation PI plus forte reste respectée).
+- `Scheduler::GuestSignalHandler` : sur signal `Yield`/`Preemption`,
+  `TryPinCurrentThreadForPreemption()` vérifie le thread courant ; si
+  `DisableCounter ≠ 0`, il écrit `InterruptFlag = 1`, épingle le thread
+  (priorité -1, remise en tête de file de son cœur, nettoyage de
+  `forceYield`/`pendingYield`) et ne fait ni `Rotate` ni `WaitSchedule`.
+  Un thread déjà épinglé reste protégé jusqu'au SVC `0x36`, même si le
+  invité a déjà remis `DisableCounter` à 0.
+- `svc::SynchronizePreemptionState` (SVC `0x36`, entrée ajoutée à la
+  table) : si le thread est épinglé, efface `InterruptFlag`, le
+  dépingle, recalcule sa priorité d'héritage et appelle `YieldThread`
+  sur lui-même ; la préemption différée est délivrée par la boucle
+  `YieldPending` post-SVC (`Rotate(false)` + `WaitSchedule`).
+- `Scheduler::UpdatePriority` n'arme pas le timer de préemption sur un
+  thread épinglé.
+- Watchdog : `DescribeThread` expose désormais `pinned` et
+  `DisableCounter`/`InterruptFlag` du TLR.
+- Validation hôte : `tools/scheduler_tests` et
+  `tools/synchronization_tests` passent (dont le scénario T48 p44 /
+  T5 p48 avec `DisableCounter=1`, l'inversion de file, et le yield au
+  SVC `0x36`). Tests compilés avec `clang++`/`g++`, ASan/UBSan ; le
+  test `tools/diagnostics_tests/watchdog.py` n'a pas pu être rejoué
+  localement faute de sous-module `fmt` présent, la compilation CI
+  Android le vérifiera.
+- Limite : le code invité exact après `0x804E43840`/`0x804E42F64`
+  reste non désassemblé (NSO non récupérés), le mécanisme est établi
+  par la sémantique HOS/Atmosphère et les traces SVC. Validation sur
+  S21 après build CI et relance du pont Scropy à faire.

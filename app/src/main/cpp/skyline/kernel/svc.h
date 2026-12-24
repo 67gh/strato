@@ -254,6 +254,12 @@ namespace skyline::kernel::svc {
     void SignalToAddress(const DeviceState &state, SvcContext &ctx);
 
     /**
+     * @brief Clears ThreadLocalRegion::InterruptFlag and unpins the current thread, allowing preemption again
+     * @url https://switchbrew.org/wiki/SVC#SynchronizePreemptionState
+     */
+    void SynchronizePreemptionState(const DeviceState &state, SvcContext &ctx);
+
+    /**
      * @brief A per-SVC descriptor with its name and a function pointer
      * @note The descriptor is nullable, the validity of the descriptor can be checked with the boolean operator
      */

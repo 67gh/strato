@@ -72,6 +72,12 @@ namespace skyline {
             void MigrateToCore(const std::shared_ptr<type::KThread> &thread, CoreContext *&currentCore, CoreContext *targetCore, std::unique_lock<SpinLock> &lock);
 
             /**
+             * @brief Pins a thread which is running userland code with preemption disabled
+             * @note 'KThread::coreMigrationMutex' must not be held by the calling thread
+             */
+            void PinThreadForUserPreemption(const std::shared_ptr<type::KThread> &thread);
+
+            /**
              * @brief Trigger a thread to yield via a signal or on SVC exit if it is the current thread
              */
             void YieldThread(const std::shared_ptr<type::KThread> &thread);
@@ -121,6 +127,15 @@ namespace skyline {
              * @note This will never load balance as it uses the timeout itself as a result this shouldn't be used as a replacement for regular waits
              */
             bool TimedWaitSchedule(std::chrono::nanoseconds timeout);
+
+            /**
+             * @brief Defers a preemption attempt while the current guest thread has userland preemption disabled
+             * @details Mirrors Horizon's thread pinning: a user thread with ThreadLocalRegion::DisableCounter != 0 is pinned
+             * above all process priorities and its ThreadLocalRegion::InterruptFlag set instead of being switched out; the guest
+             * later calls SvcSynchronizePreemptionState (0x36) to clear the flag and unpin itself.
+             * @return True if the current thread was kept running (pinned), false if a normal schedule should proceed
+             */
+            bool TryPinCurrentThreadForPreemption();
 
             /**
              * @brief Rotates the calling thread's resident core queue, if it's at the front of it
