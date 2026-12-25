@@ -25,7 +25,7 @@ namespace skyline::gpu::memory {
               allocationSize(allocationSize),
               span(pointer, size) {
             if (this->allocationSize)
-                diagnostics::GpuMemoryAllocated(this->allocationSize);
+                ::skyline::diagnostics::GpuMemoryAllocated(this->allocationSize);
         }
 
         Buffer(const Buffer &) = delete;
@@ -65,7 +65,7 @@ namespace skyline::gpu::memory {
               allocationSize{allocationSize},
               span{data} {
             if (this->allocationSize)
-                diagnostics::GpuMemoryAllocated(this->allocationSize);
+                ::skyline::diagnostics::GpuMemoryAllocated(this->allocationSize);
         }
 
         ImportedBuffer(const ImportedBuffer &) = delete;
@@ -81,7 +81,7 @@ namespace skyline::gpu::memory {
         ImportedBuffer &operator=(ImportedBuffer &&other) noexcept {
             if (this != &other) {
                 if (allocationSize)
-                    diagnostics::GpuMemoryFreed(allocationSize);
+                    ::skyline::diagnostics::GpuMemoryFreed(allocationSize);
                 vkBuffer = std::move(other.vkBuffer);
                 vkMemory = std::move(other.vkMemory);
                 static_cast<span<u8> &>(*this) = other;
@@ -92,7 +92,7 @@ namespace skyline::gpu::memory {
 
         ~ImportedBuffer() {
             if (allocationSize)
-                diagnostics::GpuMemoryFreed(allocationSize);
+                ::skyline::diagnostics::GpuMemoryFreed(allocationSize);
         }
     };
 
@@ -116,7 +116,7 @@ namespace skyline::gpu::memory {
               vmaAllocation(vmaAllocation),
               allocationSize(allocationSize) {
             if (this->allocationSize)
-                diagnostics::GpuMemoryAllocated(this->allocationSize);
+                ::skyline::diagnostics::GpuMemoryAllocated(this->allocationSize);
         }
 
         Image(u8 *pointer, VmaAllocator vmaAllocator, vk::Image vkImage, VmaAllocation vmaAllocation, vk::DeviceSize allocationSize = 0)
@@ -126,7 +126,7 @@ namespace skyline::gpu::memory {
               vmaAllocation(vmaAllocation),
               allocationSize(allocationSize) {
             if (this->allocationSize)
-                diagnostics::GpuMemoryAllocated(this->allocationSize);
+                ::skyline::diagnostics::GpuMemoryAllocated(this->allocationSize);
         }
 
         Image(const Image &) = delete;

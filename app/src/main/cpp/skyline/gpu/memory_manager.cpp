@@ -41,7 +41,7 @@ namespace skyline::gpu::memory {
         if (vmaAllocator && vmaAllocation && vkBuffer)
             vmaDestroyBuffer(vmaAllocator, vkBuffer, vmaAllocation);
         if (allocationSize)
-            diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
+            ::skyline::diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
     }
 
     Image::~Image() {
@@ -51,7 +51,7 @@ namespace skyline::gpu::memory {
             vmaDestroyImage(vmaAllocator, vkImage, vmaAllocation);
         }
         if (allocationSize)
-            diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
+            ::skyline::diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
     }
 
     u8 *Image::data() {
