@@ -541,10 +541,9 @@ fence/mémoire/CPU mort, ni un crash natif.
   lors d'une sortie UI, ce qui fausse `manifest.json` et l'export
   (`interrupted_without_finish`).
 
-## 4. Correctifs et tests locaux (24–25/12)
+## 4. Correctifs, tests et intégration CI (24–25/12)
 
-Commits locaux **non poussés** (aucun credential GitHub disponible dans
-l'environnement) :
+Commits poussés sur `master` le 25/12 :
 
 - `c068fdf4` — remise en file correcte du thread displaced lors de
   l'épinglage utilisateur (`PinThreadForUserPreemption`/`Rotate`),
@@ -573,23 +572,39 @@ hors-ligne, XML), `tools/thread_trace_tests/run.py` PASS (5 variantes),
 locales Android : `-fPIE` à la place de `-no-pie` dans les deux runners de
 tests, et `-iquote` pour la trace.
 
+Chaîne CI du 25/12 :
+
+- Run `51737984669` (head `0d60da23`, avant correctif) : échec de
+  compilation native sur `skyline/gpu/memory_manager.h/.cpp`. Les appels
+  non qualifiés `diagnostics::GpuMemoryAllocated/GpuMemoryFreed`
+  résolvaient vers le namespace existant `skyline::gpu::diagnostics` au
+  lieu de `skyline::diagnostics`.
+- Correctif `48eb285b` : qualification absolue
+  `::skyline::diagnostics::GpuMemoryAllocated/GpuMemoryFreed`. Tests
+  hôtes rejoués après correctif : `diagnostics_tests`,
+  `thread_trace_tests` et `scheduler_tests` (UBSan) PASS.
+- Run `51749494794` (head `48eb285b`, build `19m16s`, versionCode 8 → 9
+  par bump CI `74f6a79a`) : **SUCCESS**, étapes « Android Assemble
+  Signed », « Prepare direct APK artifact », « Verify installable APK
+  before upload » et uploads OK. Artefacts : `strato-mainline-release.apk`
+  (28 525 772 octets, digest GitHub
+  `sha256:c699500bc27ca06b09844cb9702fa4ef51a6e83766ad58ead009ccd3b4589c0b`)
+  et `release-commit.txt`.
+
 ## 5. Suite à faire
 
-1. Pousser `c068fdf4`, `9a3394c7`, `69b19b54` sur `master` dès qu'une
-   authentification GitHub est disponible pour relancer la CI et obtenir
-   l'APK (`build.yml` incrémente `versionCode`).
-2. Relancer le pont S21/Scropy en premier plan
+1. Relancer le pont S21/Scropy en premier plan
    (`sh /data/local/rbridge.sh`) : le port `192.168.1.110:40931` refuse
    toujours les connexions, donc ni installation de l'APK ni test réel
    TotK/DBZ n'ont pu être faits pour ces correctifs.
-3. Rejouer TotK après transition de zone pour mesurer la réduction du pic
+2. Rejouer TotK après transition de zone pour mesurer la réduction du pic
    `pipeline_compile` (cache disque + futures), vérifier les nouveaux
    compteurs de timeline et confirmer que les sorties UI produisent bien
    `finish_reason: ui_exit_timeout` ou `native_returned` sans session
    `running` résiduelle.
-4. Instrumenter si besoin `ProcessSlot`/`WaitReady`/`AcquireSlot` et les
+3. Instrumenter si besoin `ProcessSlot`/`WaitReady`/`AcquireSlot` et les
    threads `Sky-CmdRecord`/`Sky-Present` pour chiffrer précisément
    l'attente `pipeline.get()` ; le code invité exact de TotK reste à
    récupérer pour une analyse plus fine.
-5. Rappel sécurité : révoquer le jeton GitHub partagé précédemment fourni.
+4. Rappel sécurité : révoquer le jeton GitHub partagé précédemment fourni.
 
