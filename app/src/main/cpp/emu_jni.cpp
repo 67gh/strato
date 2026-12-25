@@ -3,6 +3,7 @@
 
 #include "skyline/common/diagnostic_crash.h"
 #include "skyline/common/diagnostic_recorder.h"
+#include <array>
 #include <csignal>
 #include <pthread.h>
 #include <android/asset_manager_jni.h>
@@ -86,7 +87,7 @@ extern "C" JNIEXPORT void Java_org_stratoemu_strato_EmulationActivity_executeApp
 ) {
     skyline::signal::ScopedStackBlocker stackBlocker; // We do not want anything to unwind past JNI code as there are invalid stack frames which can lead to a segmentation fault
     Fps = 0;
-    skyline::diagnostics::presentedFrames.store(0, std::memory_order_relaxed);
+    skyline::diagnostics::ResetMetrics();
     AverageFrametimeMs = AverageFrametimeDeviationMs = 0.0f;
 
     pthread_setname_np(pthread_self(), "EmuMain");
@@ -181,6 +182,21 @@ extern "C" JNIEXPORT jlong Java_org_stratoemu_strato_EmulationActivity_requestDi
 
 extern "C" JNIEXPORT jlong Java_org_stratoemu_strato_EmulationActivity_getDiagnosticPresentedFrames(JNIEnv *, jobject) {
     return static_cast<jlong>(skyline::diagnostics::presentedFrames.load(std::memory_order_relaxed));
+}
+
+extern "C" JNIEXPORT jlongArray Java_org_stratoemu_strato_EmulationActivity_getDiagnosticTimelineCounters(JNIEnv *env, jobject) {
+    const auto progress{skyline::diagnostics::GetProgress()};
+    const std::array<jlong, 5> values{
+        static_cast<jlong>(progress.draws),
+        static_cast<jlong>(progress.dispatches),
+        static_cast<jlong>(skyline::diagnostics::pipelinesCompiled.load(std::memory_order_relaxed)),
+        static_cast<jlong>(skyline::diagnostics::gpuAllocatedBytes.load(std::memory_order_relaxed)),
+        static_cast<jlong>(skyline::diagnostics::guestThreads.load(std::memory_order_relaxed)),
+    };
+    auto result{env->NewLongArray(static_cast<jsize>(values.size()))};
+    if (result)
+        env->SetLongArrayRegion(result, 0, static_cast<jsize>(values.size()), values.data());
+    return result;
 }
 
 extern "C" JNIEXPORT jboolean Java_org_stratoemu_strato_EmulationActivity_stopEmulation(JNIEnv *, jobject, jboolean join) {

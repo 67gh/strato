@@ -2,6 +2,7 @@
 // Copyright © 2022 Skyline Team and Contributors (https://github.com/skyline-emu/)
 
 #include <gpu/texture/texture.h>
+#include <common/diagnostic_metrics.h>
 #include <gpu/interconnect/command_executor.h>
 #include <gpu/interconnect/common/pipeline.inc>
 #include <gpu/shader_manager.h>
@@ -103,6 +104,7 @@ namespace skyline::gpu::interconnect::kepler_compute {
             ctx.gpu.graphicsPipelineAssembler->WaitIdle();
 
         vk::raii::Pipeline pipeline{ctx.gpu.vkDevice, nullptr, pipelineInfo};
+        skyline::diagnostics::pipelinesCompiled.fetch_add(1, std::memory_order_relaxed);
 
         return Pipeline::CompiledPipeline{
             .pipeline = std::move(pipeline),

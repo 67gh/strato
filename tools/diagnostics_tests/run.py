@@ -8,7 +8,7 @@ def run(name,args):
  (out/(name+'.log')).write_text(r.stdout+r.stderr)
  if r.returncode:raise RuntimeError(name+': '+(r.stdout+r.stderr)[-7000:])
  results.append(name+': PASS');return r.stdout
-common=['g++','-std=c++20','-pthread','-g','-O1','-Wall','-Wextra','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie','-I'+str(src)]
+common=['g++','-std=c++20','-pthread','-g','-O1','-Wall','-Wextra','-fsanitize=address,undefined','-fno-omit-frame-pointer','-fPIE','-I'+str(src)]
 run('recorder_build',common+[test_source/'host_test.cpp',src/'common/diagnostic_recorder.cpp',src/'common/diagnostic_crash.cpp','-ldl','-o',out/'host_test'])
 session=Path(tempfile.mkdtemp(prefix='session-',dir=out))
 run('recorder_runtime',[out/'host_test',session])

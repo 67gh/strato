@@ -53,9 +53,12 @@ class DiagnosticSession private constructor(
     private val sessionInfo : JSONObject
 ) {
     private data class Performance(val fps : Double, val frametimeMs : Float, val sampledAtMs : Long)
+    private data class NativeCounters(val draws : Long, val dispatches : Long, val pipelinesCompiled : Long,
+                                      val gpuAllocatedBytes : Long, val guestThreadCount : Long, val sampledAtMs : Long)
 
     private val finished = AtomicBoolean(false)
     private val performance = AtomicReference<Performance?>(null)
+    private val nativeCounters = AtomicReference<NativeCounters?>(null)
     private val stateLock = Any()
     private val issues = linkedMapOf<String, JSONObject>()
     private val timeline = DiagnosticRollingLog(directory, "timeline.jsonl", "timeline.previous.jsonl", MIB)
@@ -85,6 +88,15 @@ class DiagnosticSession private constructor(
     fun updatePerformance(fps : Double, averageFrametimeMs : Float) {
         if (!finished.get() && fps.isFinite() && fps >= 0 && averageFrametimeMs.isFinite() && averageFrametimeMs >= 0)
             performance.set(Performance(fps, averageFrametimeMs, SystemClock.elapsedRealtime()))
+    }
+
+    /** Cumulative native counters sampled alongside the activity's statistics update. */
+    fun updateNativeCounters(draws : Long, dispatches : Long, pipelinesCompiled : Long,
+                             gpuAllocatedBytes : Long, guestThreadCount : Long) {
+        if (!finished.get() && draws >= 0 && dispatches >= 0 && pipelinesCompiled >= 0 &&
+            gpuAllocatedBytes >= 0 && guestThreadCount >= 0)
+            nativeCounters.set(NativeCounters(draws, dispatches, pipelinesCompiled, gpuAllocatedBytes, guestThreadCount,
+                SystemClock.elapsedRealtime()))
     }
 
     /** Best effort only: this must never replace or mask the original uncaught exception. */
@@ -250,6 +262,9 @@ class DiagnosticSession private constructor(
         val stats = performance.get()
         val statsAge = stats?.let { now - it.sampledAtMs }
         val freshStats = stats?.takeIf { statsAge != null && statsAge in 0L..2500L }
+        val counters = nativeCounters.get()
+        val countersAge = counters?.let { now - it.sampledAtMs }
+        val freshCounters = counters?.takeIf { countersAge != null && countersAge in 0L..2500L }
         val sample = JSONObject().put("utc", utcNow()).put("elapsed_ms", now - startedElapsedMs)
             .put("pid", Process.myPid()).put("sample_interval_ms", interval)
             .put("cpu_percent_one_core", if (interval > 0 && cpuDelta >= 0) 100.0 * cpuDelta / interval else JSONObject.NULL)
@@ -281,9 +296,14 @@ class DiagnosticSession private constructor(
             sample.put("host_thread_count", JSONObject.NULL)
             issue("host_threads", e)
         }
-        // Host threads are not guest threads. Native GPU/IPC counters are deliberately not fabricated.
-        sample.put("guest_thread_count", JSONObject.NULL).put("gpu_allocated_bytes", JSONObject.NULL)
-            .put("draws", JSONObject.NULL).put("dispatches", JSONObject.NULL).put("pipelines_compiled", JSONObject.NULL)
+        // Native counters are cumulative since native launch; stale JNI samples are omitted rather than extrapolated.
+        sample.put("guest_thread_count", freshCounters?.guestThreadCount ?: JSONObject.NULL)
+            .put("gpu_allocated_bytes", freshCounters?.gpuAllocatedBytes ?: JSONObject.NULL)
+            .put("draws", freshCounters?.draws ?: JSONObject.NULL)
+            .put("dispatches", freshCounters?.dispatches ?: JSONObject.NULL)
+            .put("pipelines_compiled", freshCounters?.pipelinesCompiled ?: JSONObject.NULL)
+            .put("native_counter_sample_age_ms", countersAge ?: JSONObject.NULL)
+            .put("counter_scope", "cumulative native counters; gpu_allocated_bytes is live VMA plus imported direct buffer allocations")
         timeline.append(sample.toString())
     }
 
@@ -434,9 +454,10 @@ class DiagnosticSession private constructor(
                     .put("timeline", timeline.snapshot().put("status", timelineState).put("interval_ms", 1000)
                         .put("fps_source", "real frame present submissions per callback interval; not physical display/GPU timing")
                         .put("average_frametime_ms", "callback interval divided by real frame submissions; unavailable when fps is zero"))
+                    .put("native_counters", "cumulative counters sampled from native JNI each second; stale samples beyond 2500ms are omitted; gpu_allocated_bytes is live VMA plus imported direct buffer allocations tracked by the emulator, not driver memory accounting")
                     .put("errors", JSONArray(issues.values.toList()))
                     .put("cpu_definition", "100% one_core = one logical CPU fully busy; available_cores divides by Runtime.availableProcessors at launch")
-                    .put("unavailable_in_this_delivery", JSONArray(listOf("gpu_utilization_percent", "gpu_allocation_timeline", "draw_dispatch_pipeline_counters", "guest_thread_timeline", "ipc_command_ring"))))
+                    .put("unavailable_in_this_delivery", JSONArray(listOf("gpu_utilization_percent", "ipc_command_ring"))))
             }
         } catch (e : Exception) {
             issue("collector_status_write", e)

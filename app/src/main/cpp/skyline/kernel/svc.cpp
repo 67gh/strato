@@ -1350,6 +1350,7 @@ namespace skyline::kernel::svc {
             thread->ClearUserInterruptFlag();
             thread->UnpinUserPreemption();
             thread->UpdatePriorityInheritance();
+            diagnostics::Event("user_preemption_unpin", thread->id);
             // The preemption which was deferred while userland had preemption disabled is now delivered
             state.scheduler->YieldThread(thread);
         }

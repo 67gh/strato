@@ -15,6 +15,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <time.h>
 #include <kernel/scheduler_timing.h>
@@ -31,6 +32,8 @@ using u32 = std::uint32_t;
 using u16 = std::uint16_t;
 using u8 = std::uint8_t;
 using i8 = std::int8_t;
+using i64 = std::int64_t;
+namespace diagnostics { inline void Event(std::string_view, u64 = 0, u64 = 0, u64 = 0, std::string_view = {}) {} }
 // @PRODUCTION_SPIN_LOCK@
 void SpinLock::LockSlow() { while (!try_lock()) std::this_thread::yield(); }
 template<class... T> std::runtime_error exception(const char *message, T&&...) {

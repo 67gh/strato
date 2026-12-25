@@ -20,6 +20,7 @@ namespace skyline::gpu::memory {
             std::swap(vmaAllocator, replacement.vmaAllocator);
             std::swap(vmaAllocation, replacement.vmaAllocation);
             std::swap(vkBuffer, replacement.vkBuffer);
+            std::swap(allocationSize, replacement.allocationSize);
         }
         return *this;
     }
@@ -31,6 +32,7 @@ namespace skyline::gpu::memory {
             std::swap(vmaAllocator, replacement.vmaAllocator);
             std::swap(vmaAllocation, replacement.vmaAllocation);
             std::swap(vkImage, replacement.vkImage);
+            std::swap(allocationSize, replacement.allocationSize);
         }
         return *this;
     }
@@ -38,6 +40,8 @@ namespace skyline::gpu::memory {
     Buffer::~Buffer() {
         if (vmaAllocator && vmaAllocation && vkBuffer)
             vmaDestroyBuffer(vmaAllocator, vkBuffer, vmaAllocation);
+        if (allocationSize)
+            diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
     }
 
     Image::~Image() {
@@ -46,6 +50,8 @@ namespace skyline::gpu::memory {
                 vmaUnmapMemory(vmaAllocator, vmaAllocation);
             vmaDestroyImage(vmaAllocator, vkImage, vmaAllocation);
         }
+        if (allocationSize)
+            diagnostics::GpuMemoryFreed(std::exchange(allocationSize, 0));
     }
 
     u8 *Image::data() {
@@ -115,7 +121,7 @@ namespace skyline::gpu::memory {
         ThrowOnFail(vmaCreateBuffer(vmaAllocator, &static_cast<const VkBufferCreateInfo &>(bufferCreateInfo), &allocationCreateInfo, &buffer, &allocation, &allocationInfo));
 
         try {
-            return std::make_shared<memory::StagingBuffer>(reinterpret_cast<u8 *>(allocationInfo.pMappedData), size, vmaAllocator, buffer, allocation);
+            return std::make_shared<memory::StagingBuffer>(reinterpret_cast<u8 *>(allocationInfo.pMappedData), size, vmaAllocator, buffer, allocation, allocationInfo.size);
         } catch (...) {
             // No owner exists if allocating the shared object failed.
             vmaDestroyBuffer(vmaAllocator, buffer, allocation);
@@ -142,7 +148,7 @@ namespace skyline::gpu::memory {
         VmaAllocationInfo allocationInfo;
         ThrowOnFail(vmaCreateBuffer(vmaAllocator, &static_cast<const VkBufferCreateInfo &>(bufferCreateInfo), &allocationCreateInfo, &buffer, &allocation, &allocationInfo));
 
-        return Buffer(reinterpret_cast<u8 *>(allocationInfo.pMappedData), size, vmaAllocator, buffer, allocation);
+        return Buffer(reinterpret_cast<u8 *>(allocationInfo.pMappedData), size, vmaAllocator, buffer, allocation, allocationInfo.size);
     }
 
     Image MemoryManager::AllocateImage(const vk::ImageCreateInfo &createInfo) {
@@ -155,7 +161,7 @@ namespace skyline::gpu::memory {
         VmaAllocationInfo allocationInfo;
         ThrowOnFail(vmaCreateImage(vmaAllocator, &static_cast<const VkImageCreateInfo &>(createInfo), &allocationCreateInfo, &image, &allocation, &allocationInfo));
 
-        return Image(vmaAllocator, image, allocation);
+        return Image(vmaAllocator, image, allocation, allocationInfo.size);
     }
 
     Image MemoryManager::AllocateMappedImage(const vk::ImageCreateInfo &createInfo) {
@@ -169,7 +175,7 @@ namespace skyline::gpu::memory {
         VmaAllocationInfo allocationInfo;
         ThrowOnFail(vmaCreateImage(vmaAllocator, &static_cast<const VkImageCreateInfo &>(createInfo), &allocationCreateInfo, &image, &allocation, &allocationInfo));
 
-        return Image(vmaAllocator, image, allocation);
+        return Image(vmaAllocator, image, allocation, allocationInfo.size);
     }
 
     ImportedBuffer MemoryManager::ImportBuffer(span<u8> cpuMapping) {
@@ -199,6 +205,6 @@ namespace skyline::gpu::memory {
             .memoryOffset = 0
         }});
 
-        return ImportedBuffer{cpuMapping, std::move(buffer), std::move(memory)};
+        return ImportedBuffer{cpuMapping, std::move(buffer), std::move(memory), cpuMapping.size()};
     }
 }

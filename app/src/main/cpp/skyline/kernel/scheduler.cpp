@@ -2,6 +2,7 @@
 // Copyright © 2020 Skyline Team and Contributors (https://github.com/skyline-emu/)
 
 #include <unistd.h>
+#include <common/diagnostic_recorder.h>
 #include <common/signal.h>
 #include <common/trace.h>
 #include "types/KProcess.h"
@@ -126,6 +127,7 @@ namespace skyline::kernel {
 
         thread->forceYield = false;
         thread->pendingYield = false;
+        skyline::diagnostics::Event("user_preemption_pin", thread->id, thread->coreId, static_cast<u64>(static_cast<i64>(thread->basePriority.load())));
         LOGD("Pinned T{} on C{} for userland critical section (DisableCounter={}, priority {} -> {})",
              thread->id, core->id, thread->GetUserDisableCount(), thread->basePriority.load(), thread->priority.load());
     }

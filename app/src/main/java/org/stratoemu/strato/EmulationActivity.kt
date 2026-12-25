@@ -134,6 +134,8 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
 
     @Volatile
     private var diagnosticSession : DiagnosticSession? = null
+    @Volatile
+    private var nativeExecutionReturned = true
     private val diagnosticHandler = Handler(Looper.getMainLooper())
     private val performanceStatistics = object : Runnable {
         override fun run() {
@@ -160,6 +162,10 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
                 if (lastDiagnosticSession === it && interval > 0 && delta >= 0) {
                     val rate = 1000.0 * delta / interval
                     it.updatePerformance(rate, if (delta > 0) interval.toFloat() / delta else 0f)
+                }
+                runCatching { getDiagnosticTimelineCounters() }.getOrNull()?.let { counters ->
+                    if (counters.size >= 5)
+                        it.updateNativeCounters(counters[0], counters[1], counters[2], counters[3], counters[4])
                 }
                 lastDiagnosticSession = it
                 lastDiagnosticFrames = frames
@@ -249,6 +255,7 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
      */
     private external fun updatePerformanceStatistics()
     private external fun getDiagnosticPresentedFrames() : Long
+    private external fun getDiagnosticTimelineCounters() : LongArray
     private external fun traceMovieButton(romfs: Boolean)
     private external fun requestDiagnosticCapture(gpuCapture : Boolean) : Long
 
@@ -290,6 +297,17 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
             runOnUiThread {
                 if (shouldFinish) {
                     shouldFinish = false
+                    // Ask the guest to stop so the native thread can flush diagnostics before the
+                    // process is killed. Abrupt UI exits otherwise leave the session marked running.
+                    val emulation = emulationThread
+                    val session = diagnosticSession
+                    val nativeStillRunning = emulation?.isAlive == true && !nativeExecutionReturned
+                    if (nativeStillRunning) {
+                        try { stopEmulation(false) } catch (_ : Throwable) { }
+                        try { emulation?.join(1500) } catch (_ : InterruptedException) { Thread.currentThread().interrupt() }
+                    }
+                    // finish() is idempotent: a clean native return already recorded native_returned.
+                    try { session?.finish("ui_exit_timeout") } catch (_ : Throwable) { }
                     if (returnToMain)
                         startActivity(Intent(applicationContext, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
                     Process.killProcess(Process.myPid())
@@ -325,6 +343,7 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
 
         GpuDriverHelper.ensureFileRedirectDir(this)
         emulationThread = Thread {
+            nativeExecutionReturned = false
             val nativeSettings = NativeSettings(this, emulationSettings)
             val session = try {
                 DiagnosticSession.start(applicationContext, item.titleId ?: item.key(), item.title ?: "unknown", nativeSettings)
@@ -347,6 +366,7 @@ class EmulationActivity : AppCompatActivity(), SurfaceHolder.Callback, View.OnTo
                     Log.w(Tag, "Could not finalize diagnostic collection", e)
                 } finally {
                     diagnosticSession = null
+                    nativeExecutionReturned = true
                 }
             }
             returnFromEmulation()

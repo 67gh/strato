@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "diagnostic_recorder.h"
+#include "diagnostic_metrics.h"
 #include "diagnostic_session.h"
 #include "thread_activity.h"
 #include <thread>
@@ -257,6 +258,7 @@ void RecordDuration(Timing kind, Id ns) noexcept {
 }
 bool SessionTraceEnabled() noexcept { return RecorderEnabled() && traceEnabled.load(std::memory_order_relaxed); }
 void GuestThread(Id guest,Id handle,bool exited) noexcept {
+    GuestThreadChanged(exited);
     if(!RecorderEnabled())return;
     activities.Guest(static_cast<Id>(syscall(SYS_gettid)),guest,handle,Now(),exited);
     Event(exited?"guest_thread_exit":"guest_thread_start",guest,handle);

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <vk_mem_alloc.h>
+#include <common/diagnostic_metrics.h>
 #include "fence_cycle.h"
 
 namespace skyline::gpu::memory {
@@ -15,12 +16,17 @@ namespace skyline::gpu::memory {
         VmaAllocator vmaAllocator;
         VmaAllocation vmaAllocation;
         vk::Buffer vkBuffer;
+        vk::DeviceSize allocationSize{};
 
-        constexpr Buffer(u8 *pointer, size_t size, VmaAllocator vmaAllocator, vk::Buffer vkBuffer, VmaAllocation vmaAllocation)
+        Buffer(u8 *pointer, size_t size, VmaAllocator vmaAllocator, vk::Buffer vkBuffer, VmaAllocation vmaAllocation, vk::DeviceSize allocationSize = 0)
             : vmaAllocator(vmaAllocator),
               vkBuffer(vkBuffer),
               vmaAllocation(vmaAllocation),
-              span(pointer, size) {}
+              allocationSize(allocationSize),
+              span(pointer, size) {
+            if (this->allocationSize)
+                diagnostics::GpuMemoryAllocated(this->allocationSize);
+        }
 
         Buffer(const Buffer &) = delete;
 
@@ -28,6 +34,7 @@ namespace skyline::gpu::memory {
             : vmaAllocator(std::exchange(other.vmaAllocator, nullptr)),
               vmaAllocation(std::exchange(other.vmaAllocation, nullptr)),
               vkBuffer(std::exchange(other.vkBuffer, {})),
+              allocationSize(std::exchange(other.allocationSize, 0)),
               span(other) {}
 
         Buffer &operator=(const Buffer &) = delete;
@@ -50,22 +57,43 @@ namespace skyline::gpu::memory {
     struct ImportedBuffer : public span<u8> {
         vk::raii::Buffer vkBuffer;
         vk::raii::DeviceMemory vkMemory;
+        vk::DeviceSize allocationSize{};
 
-        ImportedBuffer(span<u8> data, vk::raii::Buffer vkBuffer, vk::raii::DeviceMemory vkMemory)
+        ImportedBuffer(span<u8> data, vk::raii::Buffer vkBuffer, vk::raii::DeviceMemory vkMemory, vk::DeviceSize allocationSize = 0)
             : vkBuffer{std::move(vkBuffer)},
               vkMemory{std::move(vkMemory)},
-              span{data} {}
+              allocationSize{allocationSize},
+              span{data} {
+            if (this->allocationSize)
+                diagnostics::GpuMemoryAllocated(this->allocationSize);
+        }
 
         ImportedBuffer(const ImportedBuffer &) = delete;
 
         ImportedBuffer(ImportedBuffer &&other)
             : vkBuffer{std::move(other.vkBuffer)},
               vkMemory{std::move(other.vkMemory)},
+              allocationSize{std::exchange(other.allocationSize, 0)},
               span{other} {}
 
         ImportedBuffer &operator=(const ImportedBuffer &) = delete;
 
-        ImportedBuffer &operator=(ImportedBuffer &&) = default;
+        ImportedBuffer &operator=(ImportedBuffer &&other) noexcept {
+            if (this != &other) {
+                if (allocationSize)
+                    diagnostics::GpuMemoryFreed(allocationSize);
+                vkBuffer = std::move(other.vkBuffer);
+                vkMemory = std::move(other.vkMemory);
+                static_cast<span<u8> &>(*this) = other;
+                allocationSize = std::exchange(other.allocationSize, 0);
+            }
+            return *this;
+        }
+
+        ~ImportedBuffer() {
+            if (allocationSize)
+                diagnostics::GpuMemoryFreed(allocationSize);
+        }
     };
 
     /**
@@ -80,17 +108,26 @@ namespace skyline::gpu::memory {
         VmaAllocator vmaAllocator;
         VmaAllocation vmaAllocation;
         vk::Image vkImage;
+        vk::DeviceSize allocationSize{};
 
-        constexpr Image(VmaAllocator vmaAllocator, vk::Image vkImage, VmaAllocation vmaAllocation)
+        Image(VmaAllocator vmaAllocator, vk::Image vkImage, VmaAllocation vmaAllocation, vk::DeviceSize allocationSize = 0)
             : vmaAllocator(vmaAllocator),
               vkImage(vkImage),
-              vmaAllocation(vmaAllocation) {}
+              vmaAllocation(vmaAllocation),
+              allocationSize(allocationSize) {
+            if (this->allocationSize)
+                diagnostics::GpuMemoryAllocated(this->allocationSize);
+        }
 
-        constexpr Image(u8 *pointer, VmaAllocator vmaAllocator, vk::Image vkImage, VmaAllocation vmaAllocation)
+        Image(u8 *pointer, VmaAllocator vmaAllocator, vk::Image vkImage, VmaAllocation vmaAllocation, vk::DeviceSize allocationSize = 0)
             : pointer(pointer),
               vmaAllocator(vmaAllocator),
               vkImage(vkImage),
-              vmaAllocation(vmaAllocation) {}
+              vmaAllocation(vmaAllocation),
+              allocationSize(allocationSize) {
+            if (this->allocationSize)
+                diagnostics::GpuMemoryAllocated(this->allocationSize);
+        }
 
         Image(const Image &) = delete;
 
@@ -98,7 +135,8 @@ namespace skyline::gpu::memory {
             : pointer(std::exchange(other.pointer, nullptr)),
               vmaAllocator(std::exchange(other.vmaAllocator, nullptr)),
               vmaAllocation(std::exchange(other.vmaAllocation, nullptr)),
-              vkImage(std::exchange(other.vkImage, {})) {}
+              vkImage(std::exchange(other.vkImage, {})),
+              allocationSize(std::exchange(other.allocationSize, 0)) {}
 
         Image &operator=(const Image &) = delete;
 
