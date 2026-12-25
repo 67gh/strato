@@ -428,3 +428,168 @@ début de session) : la période du gel (~64–107 s) n'est pas couverte.
   reste non désassemblé (NSO non récupérés), le mécanisme est établi
   par la sémantique HOS/Atmosphère et les traces SVC. Validation sur
   S21 après build CI et relance du pont Scropy à faire.
+
+# Nouveau lot du 24 décembre 2026 — chute TotK à 48 s et arrêt DBZ
+
+Archive jointe `diagnostics-30d218fa-170f-4ed5-b553-1d7ea90fc785.zip`
+(original non modifié), extraite dans
+`/data/user/0/ai.antigem/files/usr/tmp/diag_24_new/`. Deux sessions,
+build `v2026.12.22-39cad177adc9-master-c3410b508336` (versionCode 7,
+commit `c3410b508336e366ef368004716054bf6f560148`, avec le correctif trace
+32 Mio et le premier correctif d'épinglage utilisateur), même S21 Ultra,
+Turnip T22-hotfix, validation indisponible :
+
+| Session | Jeu | Session ID | Début UTC | Durée | Fichier |
+|---|---|---|---|---|---|
+| `diagnostic-1` | DRAGON BALL: Sparking! ZERO | `1798128776512-11030-31e31878` | 24/12 16:12:56 | 72 s | `diagnostic-1` |
+| `diagnostic-2` | Tears of the Kingdom | `1798128627685-7120-4e69530c` | 24/12 16:10:27 | 143 s | `diagnostic-2` |
+
+Réglages effectifs identiques (`isDocked=true`, `forceTripleBuffering=true`,
+`executorSlotCountScale=4`, `executorFlushThreshold=256`,
+`shader_cache=enabled`, `freeGuestTextureMemory=false`,
+`enableFastGpuReadbackHack=true`, `disableShaderCache=false`).
+
+## 1. TotK — chute durable à 48 s (`diagnostic-2`)
+
+- **Timeline** : 30 FPS jusqu'à 47 s, puis **19,98 FPS à 48 s**,
+  **0 FPS à 49–52 s** (CPU 298–540 % d'un cœur), puis **1–8 FPS de 53 à
+  143 s** avec 208–676 % CPU. 108 threads hôtes dès 45 s.
+- **Mémoire** : RSS maximal **3,87 Gio (4,15 Go)** à 46 s, chute à ~3,53 Gio
+  à 50 s puis ~1,62 Gio vers 108–110 s, avant une remontée à ~2,0 Gio à
+  143 s. Budget Vulkan supporté mais désactivé (`vulkan.json`), aucune
+  famine mémoire mise en évidence.
+- **GPU / GPFIFO** : dernière `QueueBuffer` à 46,613 s, silence
+  `SubmitGpfifo`/`QueueBuffer` de ~4,4 s (46,9–51,337 s), reprise avec
+  `SubmitGpfifo numEntries=4857`, rafale 689/687/675… puis gros submits
+  (11 802, 11 790, 12 415, 12 418, 7 821, 17 920, 13 281). Quatre
+  `texture GetView` à 48,37–48,66 s puis quatre à 51,4–51,8 s ; rafales
+  `nvmap Alloc`/`Create` (handles 16120→16172) à 52,32–55,96 s.
+- **Preuve de compilation de pipelines** : au chargement,
+  `PipelineManager: Loaded 1119 graphics pipelines in 1616ms` à 1,812 s
+  (cache sérialisé à 1,850 s, `0x296D31` octets). La map atteint
+  `#3228` à 141,5 s, soit **~2 109 pipelines graphiques neufs créés en
+  runtime**, avec 8 threads `BS::thread_pool` (Thread-4..11) à 374–432
+  appels `pipeline_compile` chacun. Seuls ~159 binaires shader invités et
+  ~161 SPIR-V distincts sont capturés pour ~3 228 pipelines : forte
+  redondance de compilation, car `ShaderManager` ne cache pas les shaders
+  traduits et `MakePipelineShaders` re-parse/traduit/émet le SPIR-V et crée
+  les modules Vulkan à chaque nouveau pipeline, synchronement sur GPFIFO
+  sous `poolMutex` (seuls les `vkCreateGraphicsPipelines` sont parallèles).
+- **Blocage sur un pipeline neuf** : frame 1433, 239 draws en 4,96 ms
+  (GPFIFO actif jusqu'à `117589369149829` ns puis silence ~183 ms ; aucun
+  `submit_begin` après `117589362799516`, tid 7178, cycle 7968830).
+  Pipeline `#3227` créé à `117589327730298` ns compilé en 461 µs ;
+  `#3228` créé à `117589347691443` ns, `pipeline_compile` du Thread-7
+  (tid 7200) encore actif >204,5 ms au snapshot `117589552194725` ns,
+  bind de `#3228` à `117589347781391` ns. Le thread `Sky-CmdRecord` attend
+  donc le `pipeline.get()` synchrone de `SetPipelineFutureCmdImpl::Record`
+  pendant la compilation. Les watchdogs #20..#65, les HOS-1/HOS-48 en
+  `SvcWaitForAddress` (~147,8 ms) et l'activité GPFIFO confirment une
+  attente fonctionnelle, pas un fence/mémoire/CPU mort.
+- **Flight recorder** : frames 1426–1433, 2 006 884 draws, 10 948
+  dispatches, 18 406 submissions/completions, 1 433 présents ;
+  25,8 M événements, 481 258 drops, 25 795 461 overwritten, 17 740
+  artefacts drops. Les 5 `gpu_pushbuffer` encore marqués actifs dans
+  `thread_activity.json` sont un artefact des mises à jour `Begin`/`End`
+  perdues par `try_lock` dans `ThreadActivities::Update`
+  (`lost_updates=8`), pas des appels réellement bloqués.
+- **Fin de session** : pas de crash natif (`native_crash.bin` vide),
+  `session.json` reste `status: running`, `finish_reason: null`,
+  `manifest.json` indique `interrupted_without_finish: true`. La fermeture
+  UI tue le processus dans `returnFromEmulation()` avant que le `finally`
+  Kotlin n'appelle `finish("native_returned")`.
+
+**Cause principale confirmée** : transition/chargement de nouvelle zone à
+48 s déclenchant une tempête de compilation de ~2 109 pipelines inédits,
+aggravée par l'attente synchrone du `pipeline.get()` sur `Sky-CmdRecord`.
+La compilation shader redondante et la sérialisation du cache uniquement au
+prochain lancement expliquent la durée de la chute. Ce n'est ni un blocage
+fence/mémoire/CPU mort, ni un crash natif.
+
+## 2. DBZ — arrêt en fin de test (`diagnostic-1`)
+
+- **Timeline** : 0 FPS pendant le chargement 10–44 s, 17 FPS à 45 s,
+  29–30 FPS de 50 à 68 s, puis 19,96 FPS à 70 s, 12,99 à 71 s et
+  **0 FPS à 72 s**. Threads hôtes **94 → 55** à 71 s, CPU **32,2 %**,
+  RSS ~2,65 Gio. `recorder_status` : 9 207 draws, 4 711 dispatches,
+  6 117 submissions = 6 117 completions, 827 présents.
+- `hang_snapshot.json` (`no_completion_or_present_10s`,
+  `guest_wait_loading_or_idle`, `proven_cause=false`, 32 échantillons) :
+  cœur 1 `T3(p44) T42(p44)`, cœur 2 verrouillé, attentes multiples sur
+  clés de synchronisation ; pas de boucle invitée à 100 %.
+- Même signature que l'arrêt DBZ du 23/12 : sortie/fermeture UI utilisateur
+  (effondrement simultané des FPS, du CPU et des threads jusqu'à 55), sans
+  crash natif ni preuve de gel actif. Session elle aussi laissée
+  `status: running` (`interrupted_without_finish`).
+
+## 3. Scores de l'outil de diagnostic
+
+- **Timeline** : 1 Hz fidèle pour FPS/CPU/RSS/threads hôtes (72 et 144
+  échantillons), mais `draws`, `dispatches`, `pipelines_compiled`,
+  `gpu_allocated_bytes`, `guest_thread_count` toujours `null` dans ce lot
+  (`collector.json` les classait dans `unavailable_in_this_delivery`).
+- **Pins/syncs** : `emulation.log` diag-2 compte 55
+  `PinThreadForUserPreemption` contre 53 `SynchronizePreemptionState`.
+  L'écart n'est pas un bug de sémantique mais un effet du rate-limit des
+  logs (~8 lignes/s par site) ; les événements de trace explicites
+  `user_preemption_pin`/`user_preemption_unpin` permettent de récupérer
+  l'appariement.
+- **`thread_activity.json`** : `lost_updates=8` sur TotK, `lost_updates=2`
+  sur DBZ, d'où des appels actifs périmés ; corrigé côté producteur par un
+  verrou bloquant court dans `ThreadActivities::Update`.
+- **Cycle de vie** : les deux sessions restent `running` faute de `finish`
+  lors d'une sortie UI, ce qui fausse `manifest.json` et l'export
+  (`interrupted_without_finish`).
+
+## 4. Correctifs et tests locaux (24–25/12)
+
+Commits locaux **non poussés** (aucun credential GitHub disponible dans
+l'environnement) :
+
+- `c068fdf4` — remise en file correcte du thread displaced lors de
+  l'épinglage utilisateur (`PinThreadForUserPreemption`/`Rotate`),
+  `tools/scheduler_tests` PASS.
+- `9a3394c7` — persistance du cache Vulkan en cours d'exécution :
+  sauvegarde débouncée (quiet 2 s, max 10 s) sur thread dédié dans
+  `GraphicsPipelineAssembler`, flush final au destructeur,
+  `SavePipelineCache()` demande un flush, `shared_mutex` autour de
+  `createGraphicsPipeline` et du snapshot `getData` ; arrêt/drain/flush du
+  writer de pipeline state bundles (`PipelineCacheManager`) ; verrou
+  bloquant court dans `ThreadActivities::Update` pour ne plus perdre les
+  paires Begin/End ; tests hôtes `tools/thread_trace_tests` PASS.
+- `69b19b54` — compteurs natifs cumulés exposés en JNI
+  (`draws`, `dispatches`, `pipelines_compiled`, `gpu_allocated_bytes` suivi
+  manuel VMA + buffers importés, `guest_thread_count`) et injectés dans
+  `timeline.jsonl` via `DiagnosticSession.updateNativeCounters` ;
+  événements explicites pin/unpin ; fin de session fiable dans
+  `returnFromEmulation()` (demande d'arrêt natif bornée à 1,5 s puis
+  `finish("ui_exit_timeout")` idempotent avant `Process.killProcess`) ;
+  `collector.json` ne liste plus ces compteurs comme indisponibles.
+
+Tests hôtes rejoués le 25/12 : `tools/diagnostics_tests/run.py` PASS
+(recorder, IPC flood, JSON/corrélation, Vulkan API, crash, inspecteur
+hors-ligne, XML), `tools/thread_trace_tests/run.py` PASS (5 variantes),
+`tools/scheduler_tests/run.py` PASS (UBSan). Adaptations de compilation
+locales Android : `-fPIE` à la place de `-no-pie` dans les deux runners de
+tests, et `-iquote` pour la trace.
+
+## 5. Suite à faire
+
+1. Pousser `c068fdf4`, `9a3394c7`, `69b19b54` sur `master` dès qu'une
+   authentification GitHub est disponible pour relancer la CI et obtenir
+   l'APK (`build.yml` incrémente `versionCode`).
+2. Relancer le pont S21/Scropy en premier plan
+   (`sh /data/local/rbridge.sh`) : le port `192.168.1.110:40931` refuse
+   toujours les connexions, donc ni installation de l'APK ni test réel
+   TotK/DBZ n'ont pu être faits pour ces correctifs.
+3. Rejouer TotK après transition de zone pour mesurer la réduction du pic
+   `pipeline_compile` (cache disque + futures), vérifier les nouveaux
+   compteurs de timeline et confirmer que les sorties UI produisent bien
+   `finish_reason: ui_exit_timeout` ou `native_returned` sans session
+   `running` résiduelle.
+4. Instrumenter si besoin `ProcessSlot`/`WaitReady`/`AcquireSlot` et les
+   threads `Sky-CmdRecord`/`Sky-Present` pour chiffrer précisément
+   l'attente `pipeline.get()` ; le code invité exact de TotK reste à
+   récupérer pour une analyse plus fine.
+5. Rappel sécurité : révoquer le jeton GitHub partagé précédemment fourni.
+
