@@ -2,6 +2,7 @@
 // Copyright © 2022 Skyline Team and Contributors (https://github.com/skyline-emu/)
 
 #include <boost/functional/hash.hpp>
+#include <common/diagnostic_metrics.h>
 #include <common/diagnostic_recorder.h>
 #include <system_error>
 #include <fstream>
@@ -135,11 +136,88 @@ namespace skyline::gpu {
         : gpu{gpu},
           vkPipelineCache{DeserialisePipelineCache(gpu, pipelineCacheDir)},
           pool{gpu.traits.quirks.brokenMultithreadedPipelineCompilation ? 1U : 0U},
-          pipelineCacheDir{pipelineCacheDir} {}
+          pipelineCacheDir{pipelineCacheDir} {
+        cacheSaverThread = std::thread(&GraphicsPipelineAssembler::CacheSaverLoop, this);
+    }
 
     GraphicsPipelineAssembler::~GraphicsPipelineAssembler() {
         // Drain workers before members used by those workers are destroyed.
         pool.wait_for_tasks();
+        {
+            std::scoped_lock lock{cacheSaveMutex};
+            cacheSaverStop = true;
+        }
+        cacheSaveCondition.notify_all();
+        if (cacheSaverThread.joinable())
+            cacheSaverThread.join();
+
+        bool pending;
+        {
+            std::scoped_lock lock{cacheSaveMutex};
+            pending = cacheDirty || saveRequested;
+        }
+        if (pending)
+            SavePipelineCacheNow();
+    }
+
+    void GraphicsPipelineAssembler::MarkPipelineCacheDirty() {
+        const auto now{std::chrono::steady_clock::now()};
+        {
+            std::scoped_lock lock{cacheSaveMutex};
+            if (!cacheDirty)
+                firstDirty = now;
+            cacheDirty = true;
+            lastDirty = now;
+        }
+        cacheSaveCondition.notify_one();
+    }
+
+    void GraphicsPipelineAssembler::SavePipelineCacheNow() {
+        try {
+            std::vector<u8> rawData;
+            {
+                std::unique_lock lock{vkPipelineCacheMutex};
+                rawData = std::vector<u8>{vkPipelineCache.getData()};
+            }
+            if (!rawData.empty())
+                SerialisePipelineCache(gpu, pipelineCacheDir, rawData);
+        } catch (const std::exception &error) {
+            LOGW("Cannot save Vulkan pipeline cache: {}", error.what());
+        } catch (...) {
+            LOGW("Cannot save Vulkan pipeline cache: unknown error");
+        }
+    }
+
+    void GraphicsPipelineAssembler::CacheSaverLoop() {
+        constexpr auto QuietDelay{std::chrono::seconds(2)};
+        constexpr auto MaxDelay{std::chrono::seconds(10)};
+        std::unique_lock lock{cacheSaveMutex};
+        while (!cacheSaverStop) {
+            cacheSaveCondition.wait(lock, [this] { return cacheSaverStop || saveRequested || cacheDirty; });
+            if (cacheSaverStop)
+                break;
+            if (!saveRequested && cacheDirty) {
+                // Wait for compilations to settle, but still flush periodically during long bursts.
+                auto deadline{std::min(lastDirty + QuietDelay, firstDirty + MaxDelay)};
+                while (!cacheSaverStop && !saveRequested) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        break;
+                    cacheSaveCondition.wait_until(lock, deadline);
+                    if (!cacheDirty)
+                        break;
+                    deadline = std::min(lastDirty + QuietDelay, firstDirty + MaxDelay);
+                }
+            }
+            if (cacheSaverStop)
+                break;
+            if (!saveRequested && !cacheDirty)
+                continue;
+            saveRequested = false;
+            cacheDirty = false;
+            lock.unlock();
+            SavePipelineCacheNow();
+            lock.lock();
+        }
     }
 
     void GraphicsPipelineAssembler::ReleasePipelineDescription(std::list<PipelineDescription>::iterator it) {
@@ -251,6 +329,7 @@ namespace skyline::gpu {
         const auto diagnosticId=skyline::diagnostics::NewId();
         skyline::diagnostics::Operation diagnosticOperation("pipeline_compile", diagnosticId, skyline::diagnostics::Timing::Pipeline);
         auto pipeline{[&] {
+            std::shared_lock cacheLock{vkPipelineCacheMutex};
             try {
                 return gpu.vkDevice.createGraphicsPipeline(vkPipelineCache, vk::GraphicsPipelineCreateInfo{
                     .pStages = pipelineDescIt->shaderStages.data(),
@@ -277,7 +356,9 @@ namespace skyline::gpu {
             }
         }()};
 
+        skyline::diagnostics::pipelinesCompiled.fetch_add(1, std::memory_order_relaxed);
         diagnosticOperation.Finish(0,"graphics_pipeline_created");
+        MarkPipelineCacheDirty();
         descriptionGuard.reset();
         std::function<void()> callback;
         {
@@ -331,14 +412,11 @@ namespace skyline::gpu {
     }
 
     void GraphicsPipelineAssembler::SavePipelineCache() {
-        std::ignore = pool.submit([this] () {
-            try {
-                std::vector<u8> rawData{vkPipelineCache.getData()};
-                SerialisePipelineCache(gpu, pipelineCacheDir, rawData);
-            } catch (const std::exception &error) {
-                LOGW("Cannot save Vulkan pipeline cache: {}", error.what());
-            }
-        });
+        {
+            std::scoped_lock lock{cacheSaveMutex};
+            saveRequested = true;
+        }
+        cacheSaveCondition.notify_one();
     }
 
     void GraphicsPipelineAssembler::RegisterCompilationCallback(std::function<void()> callback) {

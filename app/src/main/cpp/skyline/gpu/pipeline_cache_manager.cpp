@@ -25,28 +25,36 @@ namespace skyline::gpu {
     };
 
     void PipelineCacheManager::Run() {
-        std::ofstream stream{stagingPath, std::ios::binary | std::ios::trunc};
-        PipelineCacheFileHeader header{};
-        stream.write(reinterpret_cast<const char *>(&header), sizeof(PipelineCacheFileHeader));
-
-        while (true) {
-            std::unique_lock lock(writeMutex);
-            if (writeQueue.empty())
-                stream.flush();
-
-            writeCondition.wait(lock, [this] { return !writeQueue.empty(); });
-            auto bundle{std::move(writeQueue.front())};
-            writeQueue.pop();
-            lock.unlock();
-
-            bundle->Serialise(stream);
-
-            header.count++;
-            // Rewrite the header with the updated count
-            auto savedPosition{stream.tellp()};
-            stream.seekp(0, std::ios_base::beg);
+        try {
+            std::ofstream stream{stagingPath, std::ios::binary | std::ios::trunc};
+            PipelineCacheFileHeader header{};
             stream.write(reinterpret_cast<const char *>(&header), sizeof(PipelineCacheFileHeader));
-            stream.seekp(savedPosition);
+
+            for (;;) {
+                std::unique_lock lock(writeMutex);
+                writeCondition.wait(lock, [this] { return stopping || !writeQueue.empty(); });
+                if (writeQueue.empty())
+                    break;
+                auto bundle{std::move(writeQueue.front())};
+                writeQueue.pop();
+                lock.unlock();
+
+                bundle->Serialise(stream);
+
+                header.count++;
+                // Rewrite the header with the updated count
+                auto savedPosition{stream.tellp()};
+                stream.seekp(0, std::ios_base::beg);
+                stream.write(reinterpret_cast<const char *>(&header), sizeof(PipelineCacheFileHeader));
+                stream.seekp(savedPosition);
+            }
+            stream.flush();
+            if (!stream)
+                LOGW("Failed to flush pipeline cache staging file");
+        } catch (const std::exception &error) {
+            LOGW("Pipeline cache writer failed: {}", error.what());
+        } catch (...) {
+            LOGW("Pipeline cache writer failed");
         }
     }
 
@@ -107,6 +115,16 @@ namespace skyline::gpu {
         // Merge any staging changes into the main file before starting the writer thread
         MergeStaging();
         writerThread = std::thread(&PipelineCacheManager::Run, this);
+    }
+
+    PipelineCacheManager::~PipelineCacheManager() {
+        {
+            std::scoped_lock lock{writeMutex};
+            stopping = true;
+        }
+        writeCondition.notify_all();
+        if (writerThread.joinable())
+            writerThread.join();
     }
 
     void PipelineCacheManager::QueueWrite(std::unique_ptr<interconnect::PipelineStateBundle> bundle) {

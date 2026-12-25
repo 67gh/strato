@@ -3,8 +3,15 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
+#include <list>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
+#include <vector>
 #include <BS_thread_pool.hpp>
 #include <vulkan/vulkan_raii.hpp>
 
@@ -57,10 +64,20 @@ namespace skyline::gpu {
 
       private:
         GPU &gpu;
+        std::shared_mutex vkPipelineCacheMutex; //!< Allows parallel pipeline creation while excluding cache snapshots
         vk::raii::PipelineCache vkPipelineCache; //!< A Vulkan Pipeline Cache which stores all unique graphics pipelines
         BS::thread_pool pool;
         std::string pipelineCacheDir;
         std::function<void()> compilationCallback;
+
+        std::mutex cacheSaveMutex; //!< Protects the debounced cache save state below
+        std::condition_variable cacheSaveCondition;
+        std::thread cacheSaverThread;
+        bool cacheDirty{};
+        bool saveRequested{};
+        bool cacheSaverStop{};
+        std::chrono::steady_clock::time_point firstDirty{};
+        std::chrono::steady_clock::time_point lastDirty{};
 
         /**
          * @brief All unique metadata in a single attachment for a compatible render pass according to Render Pass Compatibility clause in the Vulkan specification
@@ -126,6 +143,21 @@ namespace skyline::gpu {
          */
         void ReleasePipelineDescription(std::list<PipelineDescription>::iterator it);
         vk::raii::Pipeline AssemblePipeline(std::list<PipelineDescription>::iterator pipelineDescIt, vk::PipelineLayout pipelineLayout);
+
+        /**
+         * @brief Marks the Vulkan pipeline cache as changed so it is serialised after compilations settle
+         */
+        void MarkPipelineCacheDirty();
+
+        /**
+         * @brief Debounces and performs runtime persistence of the Vulkan pipeline cache
+         */
+        void CacheSaverLoop();
+
+        /**
+         * @brief Takes a coherent snapshot of the Vulkan pipeline cache and writes it to disk
+         */
+        void SavePipelineCacheNow();
 
       public:
         GraphicsPipelineAssembler(GPU &gpu, std::string_view pipelineCacheDir);

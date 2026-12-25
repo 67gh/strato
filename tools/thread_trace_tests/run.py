@@ -12,7 +12,7 @@ for variant in ['actual','small_budget']:
   source=output/'recorder_small.cpp'
   source.write_text((r/'common/diagnostic_recorder.cpp').read_text().replace('TraceBudget=32*1024*1024','TraceBudget=4096'))
  exe=output/variant
- cmd=['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-Wconversion','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer','-no-pie','-I'+str(r),'-I'+str(r/'common'),str(source),str(pathlib.Path(__file__).with_name('test.cpp')),'-o',str(exe)]
+ cmd=['g++','-std=c++20','-O1','-g','-Wall','-Wextra','-Wconversion','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer','-fPIE','-I'+str(r),'-iquote',str(r/'common'),str(source),str(pathlib.Path(__file__).with_name('test.cpp')),'-o',str(exe)]
  subprocess.run(cmd,check=True,env=env)
  for mode in (['normal','off','io','legacy'] if variant=='actual' else ['budget']):
   d=output/(variant+'_'+mode)

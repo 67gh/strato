@@ -51,8 +51,9 @@ public:
     template<class F> void Update(Word tid,F &&fn) noexcept {
         try {
             auto *slot=Find(tid); if(!slot)return;
-            std::unique_lock lock(slot->mutex,std::try_to_lock);
-            if(!lock){++slot->lost;return;}
+            // Blocking here only contends with the brief snapshot copy under try_lock, never with I/O.
+            // Dropping an update loses Begin/End pairs and leaves stale active calls in diagnostics.
+            std::unique_lock lock{slot->mutex};
             slot->state.tid=tid; fn(slot->state,*slot);
         } catch (...) {++overflow;}
     }

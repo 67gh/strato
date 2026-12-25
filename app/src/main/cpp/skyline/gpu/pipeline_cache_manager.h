@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
 #include <queue>
+#include <thread>
 #include <common.h>
 #include "interconnect/common/pipeline_state_bundle.h"
 
@@ -19,6 +22,7 @@ namespace skyline::gpu {
         std::condition_variable writeCondition; //!< Notifies the writer thread when the write queue is not empty
         std::string stagingPath; //!< The path to the staging pipeline cache file, which will be actively written to at runtime
         std::string mainPath; //!< The path to the main pipeline cache file
+        bool stopping{}; //!< Whether the writer thread should drain pending writes and exit
 
         void Run();
 
@@ -28,6 +32,8 @@ namespace skyline::gpu {
 
       public:
         PipelineCacheManager(const DeviceState &state, const std::string &path);
+
+        ~PipelineCacheManager();
 
         /**
          * @brief Queues a pipeline state bundle to be written to the cache

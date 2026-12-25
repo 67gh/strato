@@ -25,10 +25,15 @@ int main(int argc,char **argv){
  registry.Guest(100,0,0xD000,50,true);assert(slot->state.exited&&slot->state.depth==0);
  registry.Reset();for(unsigned i=1;i<=257;++i)registry.Guest(i,i,i,1,false);
  assert(registry.overflow==1);registry.Reset();
- auto *contended=registry.Find(1);std::atomic<bool> ready{},release{};
+ auto *contended=registry.Find(1);std::atomic<bool> ready{},release{},acquired{};
  std::thread holder([&]{std::lock_guard lock(contended->mutex);ready=true;while(!release)std::this_thread::yield();});
  while(!ready)std::this_thread::yield();
- registry.Begin(1,1,1,"blocked",0,0,0,"");release=true;holder.join();assert(contended->lost==1);
+ std::thread producer([&]{registry.Begin(1,1,1,"blocked",0,0,0,"");acquired=true;});
+ std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ assert(!acquired);
+ release=true;holder.join();producer.join();
+ assert(contended->state.depth==1&&contended->lost==0);
+ registry.Reset();
  Configure(dir);
  {std::ofstream options(dir+"/diagnostic_options.cfg");if(mode=="legacy")options<<"0 0\n";else options<<"0 0 "<<(mode=="off"?0:1)<<'\n';}
  InitializeRecorder();assert(RecorderEnabled());assert(SessionTraceEnabled()==(mode!="off"));
