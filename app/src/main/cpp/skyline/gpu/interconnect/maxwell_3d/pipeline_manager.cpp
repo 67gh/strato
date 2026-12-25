@@ -3,6 +3,8 @@
 // Copyright © 2022 Skyline Team and Contributors (https://github.com/skyline-emu/)
 
 #include <fstream>
+#include <unordered_map>
+#include <xxhash.h>
 #include <gpu/texture/texture.h>
 #include <gpu/diagnostics.h>
 #include <gpu/interconnect/command_executor.h>
@@ -118,17 +120,22 @@ namespace skyline::gpu::interconnect::maxwell3d {
     /**
      * @notes Roughly based on https://github.com/yuzu-emu/yuzu/blob/4ffbbc534884841f9a5536e57539bf3d1642af26/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L127
      */
-    static Shader::RuntimeInfo MakeRuntimeInfo(const PackedPipelineState &packedState, Shader::IR::Program &program, Shader::IR::Program *lastProgram, bool hasGeometry) {
+    static Shader::RuntimeInfo MakeRuntimeInfo(const PackedPipelineState &packedState,
+                                               Shader::Stage stage,
+                                               Shader::OutputTopology outputTopology,
+                                               const Shader::Info *lastInfo,
+                                               bool lastIsGeometryPassthrough,
+                                               bool hasGeometry) {
         Shader::RuntimeInfo info;
-        if (lastProgram) {
-            info.previous_stage_stores = lastProgram->info.stores;
-            if (lastProgram->is_geometry_passthrough)
-                info.previous_stage_stores.mask |= lastProgram->info.passthrough.mask;
+        if (lastInfo) {
+            info.previous_stage_stores = lastInfo->stores;
+            if (lastIsGeometryPassthrough)
+                info.previous_stage_stores.mask |= lastInfo->passthrough.mask;
         } else {
             info.previous_stage_stores.mask.set();
         }
 
-        switch (program.stage) {
+        switch (stage) {
             case Shader::Stage::VertexB:
                 if (!hasGeometry) {
                     if (packedState.topology == engine::DrawTopology::Points)
@@ -147,7 +154,7 @@ namespace skyline::gpu::interconnect::maxwell3d {
                 info.tess_spacing = ConvertShaderTessSpacing(packedState.spacing);
                 break;
             case Shader::Stage::Geometry:
-                if (program.output_topology == Shader::OutputTopology::PointList)
+                if (outputTopology == Shader::OutputTopology::PointList)
                     info.fixed_state_point_size = packedState.pointSize;
 
                 if (packedState.transformFeedbackEnable)
@@ -198,64 +205,214 @@ namespace skyline::gpu::interconnect::maxwell3d {
     }
 
     static std::array<ShaderStage, engine::ShaderStageCount> MakePipelineShaders(GPU &gpu, const PipelineStateAccessor &accessor, const PackedPipelineState &packedState) {
-        gpu.shader->ResetPools();
-
         using PipelineStage = engine::Pipeline::Shader::Type;
         auto pipelineStage{[](u32 i) { return static_cast<PipelineStage>(i); }};
         auto stageIdx{[](PipelineStage stage) { return static_cast<u8>(stage); }};
 
-        std::array<Shader::IR::Program, engine::PipelineCount> programs;
-        Shader::IR::Program *layerConversionSourceProgram{};
-        bool ignoreVertexCullBeforeFetch{};
+        std::array<ShaderBinary, engine::PipelineCount> binaries{};
+        for (u32 i{}; i < engine::PipelineCount; i++)
+            if (packedState.shaderHashes[i])
+                binaries[i] = accessor.GetShaderBinary(i);
 
-        for (u32 i{}; i < engine::PipelineCount; i++) {
-            if (!packedState.shaderHashes[i]) {
-                if (i == stageIdx(PipelineStage::Geometry) && layerConversionSourceProgram)
-                    programs[i] = gpu.shader->GenerateGeometryPassthroughShader(*layerConversionSourceProgram, ConvertShaderOutputTopology(packedState.topology));
+        auto geometryStage{stageIdx(PipelineStage::Geometry)};
+        bool geometryShaderPresent{packedState.shaderHashes[geometryStage] != 0};
+        ShaderManager::ProgramHeaderInfo geometryHeader{};
+        if (geometryShaderPresent)
+            geometryHeader = gpu.shader->GetProgramHeaderInfo(packedState.shaderHashes[geometryStage], binaries[geometryStage].binary);
+        bool hasGeometry{geometryShaderPresent && !geometryHeader.geometryPassthrough};
 
-                continue;
+        struct CbufMemoKey {
+            u32 stage;
+            u32 index;
+            u32 offset;
+
+            bool operator==(const CbufMemoKey &) const = default;
+        };
+        struct CbufMemoHash {
+            size_t operator()(const CbufMemoKey &key) const noexcept {
+                return (size_t(key.stage) * 0x9E3779B97F4A7C15ULL) ^ (size_t(key.index) << 32) ^ key.offset;
             }
+        };
 
-            auto binary{accessor.GetShaderBinary(i)};
-            auto program{gpu.shader->ParseGraphicsShader(
-                packedState.postVtgShaderAttributeSkipMask,
-                ConvertCompilerShaderStage(static_cast<PipelineStage>(i)),
-                packedState.shaderHashes[i], binary.binary, binary.baseOffset,
-                packedState.bindlessTextureConstantBufferSlotSelect,
-                packedState.viewportTransformEnable,
-                [&](u32 index, u32 offset) {
-                    u32 shaderStage{i > 0 ? (i - 1) : 0};
-                    return accessor.GetConstantBufferValue(shaderStage, index, offset);
-                }, [&](u32 index) {
-                    return accessor.GetTextureType(BindlessHandle{ .raw = index }.textureIndex);
-                })};
-            if (i == stageIdx(PipelineStage::Vertex) && packedState.shaderHashes[stageIdx(PipelineStage::VertexCullBeforeFetch)]) {
-                ignoreVertexCullBeforeFetch = true;
-                programs[i] = gpu.shader->CombineVertexShaders(programs[stageIdx(PipelineStage::VertexCullBeforeFetch)], program, binary.binary);
-            } else {
-                programs[i] = program;
+        std::unordered_map<CbufMemoKey, u32, CbufMemoHash> cbufMemo;
+        std::unordered_map<u32, Shader::TextureType> textureMemo;
+        auto readConstantBuffer{[&](u32 shaderStage, u32 index, u32 offset) -> u32 {
+            CbufMemoKey key{shaderStage, index, offset};
+            if (auto it{cbufMemo.find(key)}; it != cbufMemo.end())
+                return it->second;
+            auto value{accessor.GetConstantBufferValue(shaderStage, index, offset)};
+            cbufMemo.emplace(key, value);
+            return value;
+        }};
+        auto getTextureType{[&](u32 index) -> Shader::TextureType {
+            if (auto it{textureMemo.find(index)}; it != textureMemo.end())
+                return it->second;
+            auto type{accessor.GetTextureType(BindlessHandle{ .raw = index }.textureIndex)};
+            textureMemo.emplace(index, type);
+            return type;
+        }};
+
+        bool poolsReset{};
+        auto ensurePoolsReset{[&] {
+            if (!poolsReset) {
+                gpu.shader->ResetPools();
+                poolsReset = true;
             }
-
-            if (programs[i].info.requires_layer_emulation)
-                layerConversionSourceProgram = &programs[i];
-        }
-
-        bool hasGeometry{packedState.shaderHashes[stageIdx(PipelineStage::Geometry)] && !programs[stageIdx(PipelineStage::Geometry)].is_geometry_passthrough};
-        Shader::Backend::Bindings bindings{};
-        Shader::IR::Program *lastProgram{};
+        }};
 
         std::array<ShaderStage, engine::ShaderStageCount> shaderStages{};
+        Shader::Backend::Bindings bindings{};
 
-        for (u32 i{stageIdx(ignoreVertexCullBeforeFetch ? PipelineStage::Vertex : PipelineStage::VertexCullBeforeFetch)}; i < engine::PipelineCount; i++) {
-            if (!packedState.shaderHashes[i] && !(i == stageIdx(PipelineStage::Geometry) && layerConversionSourceProgram))
+        struct LastStageInfo {
+            const Shader::Info *info{};
+            bool isGeometryPassthrough{};
+        } lastStage{};
+
+        struct LayerSource {
+            bool valid{};
+            Shader::VaryingState stores{};
+            Shader::IR::Attribute emulatedLayer{};
+        } layerSource{};
+
+        for (u32 i{}; i < engine::PipelineCount; i++) {
+            auto stageType{pipelineStage(i)};
+            auto hash{packedState.shaderHashes[i]};
+
+            bool isVertexA{stageType == PipelineStage::VertexCullBeforeFetch};
+            bool isVertexB{stageType == PipelineStage::Vertex};
+            bool combineVertex{isVertexB && packedState.shaderHashes[stageIdx(PipelineStage::VertexCullBeforeFetch)]};
+            if (isVertexA && packedState.shaderHashes[stageIdx(PipelineStage::Vertex)])
                 continue;
 
-            auto runtimeInfo{MakeRuntimeInfo(packedState, programs[i], lastProgram, hasGeometry)};
-            shaderStages[i - (i >= 1 ? 1 : 0)] = {ConvertVkShaderStage(pipelineStage(i)),
-                                                  gpu.shader->CompileShader(runtimeInfo, programs[i], bindings, packedState.shaderHashes[i]),
-                                                  programs[i].info};
+            bool generateGeometry{!hash && i == geometryStage && layerSource.valid};
+            if (!hash && !generateGeometry)
+                continue;
 
-            lastProgram = &programs[i];
+            u32 cbufStage{i > 0 ? (i - 1) : 0};
+            ShaderManager::ConstantBufferRead stageCbufRead{[&](u32 index, u32 offset) -> u32 {
+                return readConstantBuffer(cbufStage, index, offset);
+            }};
+            ShaderManager::GetTextureType stageGetTextureType{[&](u32 index) -> Shader::TextureType {
+                return getTextureType(index);
+            }};
+
+            Shader::Stage compilerStage{};
+            Shader::OutputTopology outputTopology{};
+            if (generateGeometry) {
+                compilerStage = Shader::Stage::Geometry;
+                outputTopology = ConvertShaderOutputTopology(packedState.topology);
+            } else if (combineVertex) {
+                compilerStage = Shader::Stage::VertexB;
+            } else {
+                compilerStage = ConvertCompilerShaderStage(stageType);
+                if (i == geometryStage)
+                    outputTopology = geometryHeader.outputTopology;
+            }
+
+            auto runtimeInfo{MakeRuntimeInfo(packedState, compilerStage, outputTopology, lastStage.info, lastStage.isGeometryPassthrough, hasGeometry)};
+
+            GraphicsStageCacheKey key{};
+            key.bindings = bindings;
+            key.runtimeInfo = runtimeInfo;
+            key.postVtgShaderAttributeSkipMask = packedState.postVtgShaderAttributeSkipMask;
+            key.textureConstantBufferIndex = packedState.bindlessTextureConstantBufferSlotSelect;
+            key.viewportTransformEnabled = packedState.viewportTransformEnable;
+            if (generateGeometry) {
+                key.kind = GraphicsStageCacheKey::ProgramKind::GeometryPassthrough;
+                key.stage = Shader::Stage::Geometry;
+                key.geometrySourceStores = layerSource.stores;
+                key.geometrySourceEmulatedLayer = layerSource.emulatedLayer;
+                key.geometryOutputTopology = outputTopology;
+            } else if (combineVertex) {
+                auto vertexAStage{stageIdx(PipelineStage::VertexCullBeforeFetch)};
+                auto &vertexABinary{binaries[vertexAStage]};
+                auto &vertexBBinary{binaries[i]};
+                key.kind = GraphicsStageCacheKey::ProgramKind::CombinedVertex;
+                key.stage = Shader::Stage::VertexA;
+                key.hash = packedState.shaderHashes[vertexAStage];
+                key.baseOffset = vertexABinary.baseOffset;
+                key.binarySize = static_cast<u32>(vertexABinary.binary.size_bytes());
+                key.binaryHash = XXH64(vertexABinary.binary.data(), vertexABinary.binary.size_bytes(), 0);
+                key.secondStage = Shader::Stage::VertexB;
+                key.secondHash = hash;
+                key.secondBaseOffset = vertexBBinary.baseOffset;
+                key.secondBinarySize = static_cast<u32>(vertexBBinary.binary.size_bytes());
+                key.secondBinaryHash = XXH64(vertexBBinary.binary.data(), vertexBBinary.binary.size_bytes(), 0);
+            } else {
+                auto &binary{binaries[i]};
+                key.kind = GraphicsStageCacheKey::ProgramKind::GraphicsShader;
+                key.stage = compilerStage;
+                key.hash = hash;
+                key.baseOffset = binary.baseOffset;
+                key.binarySize = static_cast<u32>(binary.binary.size_bytes());
+                key.binaryHash = XXH64(binary.binary.data(), binary.binary.size_bytes(), 0);
+            }
+
+            const CachedGraphicsStage *entry{gpu.shader->LookupGraphicsStage(key, stageCbufRead, stageGetTextureType)};
+            if (entry) {
+                bindings = entry->outgoingBindings;
+            } else {
+                ensurePoolsReset();
+
+                ShaderManager::DependencyRecorder recorder{stageCbufRead, stageGetTextureType};
+                ShaderManager::ConstantBufferRead recordedCbufRead{[&](u32 index, u32 offset) -> u32 {
+                    return recorder.ReadConstantBuffer(index, offset);
+                }};
+                ShaderManager::GetTextureType recordedGetTextureType{[&](u32 index) -> Shader::TextureType {
+                    return recorder.ReadTextureType(index);
+                }};
+
+                Shader::IR::Program program;
+                if (generateGeometry) {
+                    Shader::IR::Program sourceStub;
+                    sourceStub.info.stores = layerSource.stores;
+                    sourceStub.info.emulated_layer = layerSource.emulatedLayer;
+                    program = gpu.shader->GenerateGeometryPassthroughShader(sourceStub, outputTopology);
+                } else if (combineVertex) {
+                    auto vertexAStage{stageIdx(PipelineStage::VertexCullBeforeFetch)};
+                    auto vertexA{gpu.shader->ParseGraphicsShader(
+                        packedState.postVtgShaderAttributeSkipMask,
+                        Shader::Stage::VertexA,
+                        packedState.shaderHashes[vertexAStage], binaries[vertexAStage].binary, binaries[vertexAStage].baseOffset,
+                        packedState.bindlessTextureConstantBufferSlotSelect,
+                        packedState.viewportTransformEnable,
+                        recordedCbufRead, recordedGetTextureType)};
+                    auto vertexB{gpu.shader->ParseGraphicsShader(
+                        packedState.postVtgShaderAttributeSkipMask,
+                        Shader::Stage::VertexB,
+                        hash, binaries[i].binary, binaries[i].baseOffset,
+                        packedState.bindlessTextureConstantBufferSlotSelect,
+                        packedState.viewportTransformEnable,
+                        recordedCbufRead, recordedGetTextureType)};
+                    program = gpu.shader->CombineVertexShaders(vertexA, vertexB, binaries[i].binary);
+                } else {
+                    program = gpu.shader->ParseGraphicsShader(
+                        packedState.postVtgShaderAttributeSkipMask,
+                        compilerStage,
+                        hash, binaries[i].binary, binaries[i].baseOffset,
+                        packedState.bindlessTextureConstantBufferSlotSelect,
+                        packedState.viewportTransformEnable,
+                        recordedCbufRead, recordedGetTextureType);
+                }
+
+                auto rawStores{program.info.stores};
+                auto rawEmulatedLayer{program.info.emulated_layer};
+                bool rawRequiresLayerEmulation{program.info.requires_layer_emulation};
+                auto module{gpu.shader->CompileShader(runtimeInfo, program, bindings, hash)};
+                entry = gpu.shader->StoreGraphicsStage(std::move(key), recorder.TakeDependencies(), module, program,
+                                                       rawStores, rawEmulatedLayer, rawRequiresLayerEmulation, bindings);
+            }
+
+            if (entry->rawRequiresLayerEmulation) {
+                layerSource.valid = true;
+                layerSource.stores = entry->rawStores;
+                layerSource.emulatedLayer = entry->rawEmulatedLayer;
+            }
+
+            shaderStages[i - (i >= 1 ? 1 : 0)] = {ConvertVkShaderStage(stageType),
+                                                  entry->module,
+                                                  entry->info};
+            lastStage = {&entry->info, entry->isGeometryPassthrough};
         }
 
         return shaderStages;
@@ -653,7 +810,7 @@ namespace skyline::gpu::interconnect::maxwell3d {
             .colorFormats = colorAttachmentFormats,
             .depthStencilFormat = depthStencilFormat ? depthStencilFormat->vkFormat : vk::Format::eUndefined,
             .sampleCount = vk::SampleCountFlagBits::e1, //TODO: fix after MSAA support
-            .destroyShaderModules = true
+            .destroyShaderModules = false // Shader modules are owned by ShaderManager's stage cache
         }, layoutBindings);
     }
 

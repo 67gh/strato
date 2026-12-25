@@ -2,6 +2,7 @@
 // Copyright © 2021 Skyline Team and Contributors (https://github.com/skyline-emu/)
 
 #include <common/diagnostic_recorder.h>
+#include <cstring>
 #include <fstream>
 #include <range/v3/algorithm.hpp>
 #include <boost/functional/hash.hpp>
@@ -31,6 +32,175 @@ namespace Shader::Log {
 }
 
 namespace skyline::gpu {
+    static u32 FloatBits(float value) {
+        u32 bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+
+    static bool RuntimeInfoEqual(const Shader::RuntimeInfo &a, const Shader::RuntimeInfo &b) {
+        if (a.generic_input_types != b.generic_input_types ||
+            a.previous_stage_stores.mask != b.previous_stage_stores.mask ||
+            a.previous_stage_legacy_stores_mapping != b.previous_stage_legacy_stores_mapping ||
+            a.convert_depth_mode != b.convert_depth_mode ||
+            a.force_early_z != b.force_early_z ||
+            a.tess_primitive != b.tess_primitive ||
+            a.tess_spacing != b.tess_spacing ||
+            a.tess_clockwise != b.tess_clockwise ||
+            a.input_topology != b.input_topology ||
+            a.fixed_state_point_size.has_value() != b.fixed_state_point_size.has_value() ||
+            a.alpha_test_func.has_value() != b.alpha_test_func.has_value() ||
+            FloatBits(a.alpha_test_reference) != FloatBits(b.alpha_test_reference) ||
+            a.y_negate != b.y_negate ||
+            a.glasm_use_storage_buffers != b.glasm_use_storage_buffers ||
+            a.xfb_varyings.size() != b.xfb_varyings.size())
+            return false;
+
+        if (a.fixed_state_point_size && FloatBits(*a.fixed_state_point_size) != FloatBits(*b.fixed_state_point_size))
+            return false;
+        if (a.alpha_test_func && *a.alpha_test_func != *b.alpha_test_func)
+            return false;
+        for (size_t i{}; i < a.xfb_varyings.size(); i++) {
+            const auto &lhs{a.xfb_varyings[i]};
+            const auto &rhs{b.xfb_varyings[i]};
+            if (lhs.buffer != rhs.buffer || lhs.stride != rhs.stride || lhs.offset != rhs.offset || lhs.components != rhs.components)
+                return false;
+        }
+        return true;
+    }
+
+    static void HashCombine(size_t &seed, u64 value) {
+        boost::hash_combine(seed, value);
+    }
+
+    static void HashVaryingState(size_t &seed, const Shader::VaryingState &state) {
+        for (size_t word{}; word < 8; word++) {
+            u64 bits{};
+            for (size_t bit{}; bit < 64; bit++)
+                bits |= u64(state.mask[word * 64 + bit]) << bit;
+            HashCombine(seed, bits);
+        }
+    }
+
+    static void HashRuntimeInfo(size_t &seed, const Shader::RuntimeInfo &info) {
+        for (auto type : info.generic_input_types)
+            HashCombine(seed, static_cast<u32>(type));
+        HashVaryingState(seed, info.previous_stage_stores);
+        HashCombine(seed, info.previous_stage_legacy_stores_mapping.size());
+        for (const auto &[from, to] : info.previous_stage_legacy_stores_mapping) {
+            HashCombine(seed, static_cast<u64>(from));
+            HashCombine(seed, static_cast<u64>(to));
+        }
+        HashCombine(seed, info.convert_depth_mode);
+        HashCombine(seed, info.force_early_z);
+        HashCombine(seed, static_cast<u32>(info.tess_primitive));
+        HashCombine(seed, static_cast<u32>(info.tess_spacing));
+        HashCombine(seed, info.tess_clockwise);
+        HashCombine(seed, static_cast<u32>(info.input_topology));
+        HashCombine(seed, info.fixed_state_point_size.has_value());
+        if (info.fixed_state_point_size)
+            HashCombine(seed, FloatBits(*info.fixed_state_point_size));
+        HashCombine(seed, info.alpha_test_func.has_value());
+        if (info.alpha_test_func)
+            HashCombine(seed, static_cast<u32>(*info.alpha_test_func));
+        HashCombine(seed, FloatBits(info.alpha_test_reference));
+        HashCombine(seed, info.y_negate);
+        HashCombine(seed, info.glasm_use_storage_buffers);
+        HashCombine(seed, info.xfb_varyings.size());
+        for (const auto &varying : info.xfb_varyings) {
+            HashCombine(seed, varying.buffer);
+            HashCombine(seed, varying.stride);
+            HashCombine(seed, varying.offset);
+            HashCombine(seed, varying.components);
+        }
+    }
+
+    bool GraphicsStageCacheKey::operator==(const GraphicsStageCacheKey &other) const {
+        if (kind != other.kind ||
+            postVtgShaderAttributeSkipMask != other.postVtgShaderAttributeSkipMask ||
+            textureConstantBufferIndex != other.textureConstantBufferIndex ||
+            viewportTransformEnabled != other.viewportTransformEnabled ||
+            bindings.unified != other.bindings.unified ||
+            bindings.uniform_buffer != other.bindings.uniform_buffer ||
+            bindings.storage_buffer != other.bindings.storage_buffer ||
+            bindings.texture != other.bindings.texture ||
+            bindings.image != other.bindings.image ||
+            bindings.texture_scaling_index != other.bindings.texture_scaling_index ||
+            bindings.image_scaling_index != other.bindings.image_scaling_index ||
+            stage != other.stage ||
+            hash != other.hash ||
+            baseOffset != other.baseOffset ||
+            binaryHash != other.binaryHash ||
+            binarySize != other.binarySize ||
+            secondStage != other.secondStage ||
+            secondHash != other.secondHash ||
+            secondBaseOffset != other.secondBaseOffset ||
+            secondBinaryHash != other.secondBinaryHash ||
+            secondBinarySize != other.secondBinarySize ||
+            geometrySourceStores.mask != other.geometrySourceStores.mask ||
+            geometrySourceEmulatedLayer != other.geometrySourceEmulatedLayer ||
+            geometryOutputTopology != other.geometryOutputTopology)
+            return false;
+        return RuntimeInfoEqual(runtimeInfo, other.runtimeInfo);
+    }
+
+    size_t GraphicsStageCacheKeyHash::operator()(const GraphicsStageCacheKey &key) const noexcept {
+        size_t seed{};
+        HashCombine(seed, static_cast<u32>(key.kind));
+        for (auto value : key.postVtgShaderAttributeSkipMask)
+            HashCombine(seed, value);
+        HashCombine(seed, key.textureConstantBufferIndex);
+        HashCombine(seed, key.viewportTransformEnabled);
+        HashCombine(seed, key.bindings.unified);
+        HashCombine(seed, key.bindings.uniform_buffer);
+        HashCombine(seed, key.bindings.storage_buffer);
+        HashCombine(seed, key.bindings.texture);
+        HashCombine(seed, key.bindings.image);
+        HashCombine(seed, key.bindings.texture_scaling_index);
+        HashCombine(seed, key.bindings.image_scaling_index);
+        HashCombine(seed, static_cast<u32>(key.stage));
+        HashCombine(seed, key.hash);
+        HashCombine(seed, key.baseOffset);
+        HashCombine(seed, key.binaryHash);
+        HashCombine(seed, key.binarySize);
+        HashCombine(seed, static_cast<u32>(key.secondStage));
+        HashCombine(seed, key.secondHash);
+        HashCombine(seed, key.secondBaseOffset);
+        HashCombine(seed, key.secondBinaryHash);
+        HashCombine(seed, key.secondBinarySize);
+        HashVaryingState(seed, key.geometrySourceStores);
+        HashCombine(seed, static_cast<u64>(key.geometrySourceEmulatedLayer));
+        HashCombine(seed, static_cast<u32>(key.geometryOutputTopology));
+        HashRuntimeInfo(seed, key.runtimeInfo);
+        return seed;
+    }
+
+    ShaderManager::DependencyRecorder::DependencyRecorder(const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType)
+        : constantBufferRead{constantBufferRead}, getTextureType{getTextureType} {}
+
+    u32 ShaderManager::DependencyRecorder::ReadConstantBuffer(u32 index, u32 offset) {
+        u64 key{(u64(index) << 32) | offset};
+        if (auto it{constantBufferValues.find(key)}; it != constantBufferValues.end())
+            return it->second;
+        u32 value{constantBufferRead(index, offset)};
+        constantBufferValues.emplace(key, value);
+        dependencies.push_back({ShaderCacheDependency::Type::ConstantBufferValue, index, offset, value});
+        return value;
+    }
+
+    Shader::TextureType ShaderManager::DependencyRecorder::ReadTextureType(u32 index) {
+        if (auto it{textureTypes.find(index)}; it != textureTypes.end())
+            return it->second;
+        auto type{getTextureType(index)};
+        textureTypes.emplace(index, type);
+        dependencies.push_back({ShaderCacheDependency::Type::TextureType, index, 0, static_cast<u32>(type)});
+        return type;
+    }
+
+    std::vector<ShaderCacheDependency> ShaderManager::DependencyRecorder::TakeDependencies() {
+        return std::move(dependencies);
+    }
+
     void ShaderManager::LoadShaderReplacements(std::string_view replacementDir) {
         std::filesystem::path replacementDirPath{replacementDir};
         if (std::filesystem::exists(replacementDirPath)) {
@@ -146,6 +316,116 @@ namespace skyline::gpu {
                 .active = false,
             },
         };
+    }
+
+    ShaderManager::~ShaderManager() {
+        std::vector<vk::ShaderModule> modules;
+        {
+            std::scoped_lock lock{graphicsStageCacheMutex};
+            for (auto &[key, bucket] : graphicsStageCache)
+                for (auto &entry : bucket)
+                    if (entry->module)
+                        modules.push_back(entry->module);
+            graphicsStageCache.clear();
+        }
+
+        for (auto module : modules)
+            (*gpu.vkDevice).destroyShaderModule(module, nullptr, *gpu.vkDevice.getDispatcher());
+    }
+
+    ShaderManager::ProgramHeaderInfo ShaderManager::GetProgramHeaderInfo(u64 hash, span<u8> binary) {
+        // Avoid the capture/dump side effects of ProcessShaderBinary since this is called for every pipeline, including cache hits
+        if (auto it{guestShaderReplacements.find(hash)}; it != guestShaderReplacements.end())
+            binary = it->second;
+        if (binary.size() < sizeof(Shader::ProgramHeader))
+            return {};
+        auto &sph{*reinterpret_cast<const Shader::ProgramHeader *>(binary.data())};
+        ProgramHeaderInfo info{};
+        info.outputTopology = sph.common3.output_topology;
+        info.geometryPassthrough = sph.common0.geometry_passthrough != 0;
+        return info;
+    }
+
+    const CachedGraphicsStage *ShaderManager::LookupGraphicsStage(const GraphicsStageCacheKey &key,
+                                                                  const ConstantBufferRead &constantBufferRead,
+                                                                  const GetTextureType &getTextureType) {
+        std::vector<const CachedGraphicsStage *> candidates;
+        {
+            std::scoped_lock lock{graphicsStageCacheMutex};
+            if (auto it{graphicsStageCache.find(key)}; it != graphicsStageCache.end()) {
+                candidates.reserve(it->second.size());
+                for (const auto &entryPtr : it->second)
+                    candidates.push_back(entryPtr.get());
+            }
+        }
+
+        const CachedGraphicsStage *result{};
+        for (const auto *entry : candidates) {
+            bool match{true};
+            for (const auto &dependency : entry->dependencies) {
+                u32 value{};
+                try {
+                    if (dependency.type == ShaderCacheDependency::Type::ConstantBufferValue)
+                        value = constantBufferRead(dependency.index, dependency.offset);
+                    else
+                        value = static_cast<u32>(getTextureType(dependency.index));
+                } catch (...) {
+                    match = false;
+                    break;
+                }
+                if (value != dependency.value) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                result = entry;
+                break;
+            }
+        }
+
+        u64 hits{}, misses{}, entries{};
+        bool log{};
+        {
+            std::scoped_lock lock{graphicsStageCacheMutex};
+            if (result)
+                graphicsStageCacheHits++;
+            else
+                graphicsStageCacheMisses++;
+            hits = graphicsStageCacheHits;
+            misses = graphicsStageCacheMisses;
+            entries = graphicsStageCacheEntries;
+            log = ((hits + misses) & 0xFF) == 0;
+        }
+        if (log)
+            LOGI("Shader stage cache: {} hits, {} misses, {} entries", hits, misses, entries);
+        return result;
+    }
+
+    CachedGraphicsStage *ShaderManager::StoreGraphicsStage(GraphicsStageCacheKey key,
+                                                           std::vector<ShaderCacheDependency> dependencies,
+                                                           vk::ShaderModule module,
+                                                           const Shader::IR::Program &program,
+                                                           Shader::VaryingState rawStores,
+                                                           Shader::IR::Attribute rawEmulatedLayer,
+                                                           bool rawRequiresLayerEmulation,
+                                                           Shader::Backend::Bindings outgoingBindings) {
+        auto entry{std::make_unique<CachedGraphicsStage>()};
+        entry->module = module;
+        entry->info = program.info;
+        entry->isGeometryPassthrough = program.is_geometry_passthrough;
+        entry->outputTopology = program.output_topology;
+        entry->rawRequiresLayerEmulation = rawRequiresLayerEmulation;
+        entry->rawEmulatedLayer = rawEmulatedLayer;
+        entry->rawStores = rawStores;
+        entry->dependencies = std::move(dependencies);
+        entry->outgoingBindings = outgoingBindings;
+        auto *result{entry.get()};
+
+        std::scoped_lock lock{graphicsStageCacheMutex};
+        graphicsStageCache[std::move(key)].push_back(std::move(entry));
+        graphicsStageCacheEntries++;
+        return result;
     }
 
     /**
