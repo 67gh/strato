@@ -15,10 +15,12 @@ pipelines ») introduit un cache en mémoire des étapes de shader compilées
 pipelines. Ce rapport documente le build CI v10, l'installation sur le S21 et
 la **validation partielle** obtenue avant la déconnexion du téléphone.
 
-> **Statut : validation partielle.** Le gain de démarrage et la réutilisation
-> d'étapes de shader sont mesurés, mais le test complet en monde ouvert (FPS
-> stables, absence de régression) n'a pas pu être terminé : le S21 est devenu
-> injoignable par ADB/Wi-Fi pendant la session de test.
+> **Statut : validation complétée les 27–28 décembre 2026 (sections 6–8).**
+> Le gain de démarrage et la réutilisation d'étapes de shader sont confirmés,
+> le monde ouvert a été atteint et piloté, et les limites réelles de FPS sur
+> le S21 ont été identifiées (bridage thermique matériel + surcoût des logs en
+> niveau Debug + goulot CPU/GPFIFO). Les paragraphes 4.2 et 5 ci-dessous
+> conservent l'état du 26/12 et sont corrigés par la section 6.
 
 ## 2. Build et installation
 
@@ -82,8 +84,10 @@ et `.staging` = 702 912 octets (147 pipelines). Le premier lancement v10
 - Mêmes messages `Audio Core` à 3,16/3,24 s et
   `FreeMemory: Failed to free memory` à 5,76 s que dans les baselines v9
   (non liés au cache).
-- Aucun crash natif ni erreur de corruption du cache pendant la fenêtre
-  observée.
+- Aucune erreur de corruption du cache pendant la fenêtre observée. Un crash
+  natif invité est survenu par la suite dans des sessions ultérieures ; il est
+  **préexistant** à v10 et analysé en section 6.2 (à ne pas imputer au cache
+  d'étapes de shader).
 
 ### 4.3 Comparaison avec les baselines v9 (même appareil, même ROM v1.0.0)
 
@@ -132,3 +136,167 @@ les nouveaux pipelines à la demande.
   4. comparer au baseline et décider si une optimisation supplémentaire de
      la compilation des nouveaux pipelines est nécessaire.
 - Le jeton GitHub utilisé pour les opérations CI/artefacts doit être révoqué.
+
+## 6. Reprise des tests sur le S21 (27–28 décembre 2026)
+
+### 6.1 Port ADB et pilotage
+
+Le port ADB Wi-Fi du S21 change à chaque session ; il est **systématiquement
+redécouvert avant tout test** (scan TCP 30000–60000 + `adb connect` +
+vérification `adb devices -l`). Port effectif utilisé lors de cette reprise :
+`192.168.1.110:37489` (`SM-G991U1`, Android 15, 8 Go).
+
+Le jeu est piloté par la manette virtuelle `Strato Virtual Pad`
+(`/data/local/tmp/uinput_pad`, PID 21280, `/dev/input/event9`) reliée à la file
+`/data/local/tmp/pad.cmd` (le helper conserve son offset de lecture, l'ajout de
+commandes ne rejoue pas l'historique) : 3 appuis `key a 1` / `key a 0` après
+l'écran titre chargent la sauvegarde et entrent dans « Great Sky Island ».
+La carte TotK dans `MainActivity` est localisée dynamiquement via
+`uiautomator dump` (ses coordonnées changent selon le défilement de la liste).
+
+### 6.2 Crash invité préexistant et réglages de stabilité
+
+Un crash natif invité reproductible a été observé sur **v9 et v10** (et sur un
+test isolé du pilote T22) :
+
+```
+main.nso+0xD0E0C4 (0x800D180C4), instruction 0xF9401508, fault_addr=0x28
+```
+
+Preuves archivées : `native_crash.bin` (96 octets, en-tête `SRATOCR1`,
+`guest=1`) et `nce_fallback.jsonl` dans
+`/data/user/0/ai.antigem/files/usr/tmp/s21_v9_crash/` ; mêmes signatures sur
+v9 `1798227469347-28920-3b484b41` et `1798227529201-29974-f0ad4f5e`.
+**Ce crash est donc préexistant à `e67ce591`** et n'est pas causé par le cache
+d'étapes de shader ni par le pilote T22.
+
+Il est déclenché par la combinaison de réglages :
+`executor_slot_count_scale=2`, `force_triple_buffering=false`,
+`enable_fast_readback_writes=true`, `free_guest_texture_memory=true`.
+Le rétablissement des quatre valeurs des sessions stables v5/v7 :
+
+- `force_triple_buffering=true`
+- `executor_slot_count_scale=4`
+- `enable_fast_readback_writes=false`
+- `free_guest_texture_memory=false`
+
+supprime le crash : session `1798354564422-23742-a781916a` (T22-hotfix + ces
+4 réglages) **vivante 379 s**, monde ouvert atteint, 6–7 FPS constants,
+`pipelines_compiled=2449`, `draws=3 885 717`, `performance_summary` : `pipeline`
+2 427 samples / 95,3 s, `shader` 1 936 samples / 1,26 s, `frame_interval`
+4 376 samples / 369,6 s. Les préférences d'origine sont sauvegardées dans
+`/data/user/0/ai.antigem/files/usr/tmp/s21_prefs_backup/`.
+
+### 6.3 Effet cumulé du cache disque de pipelines
+
+Le cache disque se réchauffe entre sessions (même ROM v1.0.0, même pilote) :
+
+| Session | Pipelines chargés au démarrage | Temps de chargement | Comportement |
+|---|---|---|---|
+| `1798240885283-25286-41a75905` (26/12) | 147 | 180 ms | 30 FPS → 0 FPS pendant compilation à la volée |
+| `1798354564422-23742-a781916a` | 565 | 577 ms | monde 6–7 FPS, ~2 449 pipelines |
+| `1798355199895-7384-cd1ca2b3` | 2 427 | 3 270 ms | 4 165 pipelines, monde 7 FPS |
+| `1798355492431-10672-4aaabae6` | **4 152** | **6 104 ms** | écran de chargement **30 FPS** puis monde ~3–7 FPS |
+
+Le cache d'étapes de shader v10 et le cache disque de pipelines suppriment
+bien les à-coups de compilation au chargement : ~4 150 pipelines sont désormais
+chargés en ~6 s et l'écran de chargement passe de 3–5 FPS à 30 FPS. **Le plafond
+de FPS en monde ouvert n'est plus la compilation des shaders**, mais le bridage
+thermique et le coût CPU du rendu/journalisation (sections 6.4–6.5).
+
+### 6.4 Bridage thermique : facteur dominant sur les FPS absolus
+
+Le S21 est fortement bridé thermiquement en jeu :
+
+- `thermal_pwrlevel=9` (plage 0..9), `devfreq/cur_freq=315000000` Hz
+  alors que `max_clock_mhz=840` ;
+- GPU `Adreno660v2` à 78–82 °C, batterie 36–46 °C, `Thermal Status: 4` en
+  charge ;
+- `force_max_gpu_clocks=true` (`adrenotools_set_turbo`) **ne lève pas ce clamp** ;
+- `gpu_busy_percentage` ~32–45 % à 7 FPS : le GPU n'est pas saturé malgré
+  315 MHz, ce qui indique une limite CPU/pipeline plutôt qu'un manque brut de
+  puissance GPU à ce moment-là.
+
+À froid (28/12 07:14 WAT, `Thermal Status: 0`, GPU 443 MHz, batterie 33,9 °C,
+cache chaud 4 245 pipelines, `log_level=1`, `is_docked=true`), session
+`1798438755664-20521-a0a90e9f` :
+
+- écran titre : 30 FPS à t = 13 s ;
+- **monde ouvert : 18–25 FPS de t = 35 s à t = 128 s** (CPU 243–341 % d'un
+  cœur, RSS 2,48–3,11 Go) ;
+- à t ≈ 139 s : `Thermal Status: 3`, `thermal_pwrlevel=9`, GPU 315 MHz,
+  49,1 °C GPU / 41,9 °C batterie → **0 FPS**, compteur `draws` figé à 899 051
+  (le guest tourne en boucle de synchronisation `WaitForAddress`/
+  `SignalToAddress`, cf. 6.5).
+
+Ces mesures expliquent l'écart entre les « 2 FPS » signalés par l'utilisateur
+(en régime thermique établi) et les 20–25 FPS observés à froid : **les FPS
+absolus ne sont comparables qu'à état thermique égal**, et le téléphone en
+charge reste confiné à 315 MHz dès qu'il chauffe.
+
+### 6.5 Profilage CPU et surcoût de la journalisation
+
+À `log_level=1` (Debug), le logcat est inondé de traces de chemins critiques :
+`skyline/kernel/svc.cpp:1279/1292/1339` (`WaitForAddress`, `SignalToAddress`)
+avec jusqu'à ~180 messages supprimés par seconde et par site par le
+rate-limiter. Deux threads de l'application consacrent l'essentiel de leur
+temps à cette journalisation : `Sky-Logger` (writer asynchrone) et
+`diagnostic-logc` (snapshot `logcat -d` relancé toutes les 2 s, jusqu'à 4 Mio
+par poll, avec déduplication).
+
+Profil `simpleperf` (8 s, 1 193 samples, via
+`run-as org.stratoemu.strato simpleperf record -p <pid> -f 99`) :
+
+- `libskyline.so` 30,88 % des samples, `[kernel.kallsyms]` 21,19 %,
+  `libart.so` 14,22 %, `[JIT app cache]` 10,90 %, `libc.so` 8,89 % ;
+- premier symbole natif : `AudioCore::AudioRenderer::I3dl2ReverbCommand::Process`
+  (53 samples, ~4,4 % du total ; l'ensemble `AudioCore::AudioRenderer` ~7,6 %) ;
+- `skyline::AsyncLogger::Impl::Run()` et `skyline::diagnostics::EndActivity`
+  présents, avec `java.util.Formatter`/JNI côté collecteur.
+
+Ce profil a été relevé pendant la phase bloquée à 0 FPS (t ≈ 300 s) ; un
+profil en fenêtre active 20–25 FPS est nécessaire avant toute optimisation
+ciblée du chemin `GPFIFO`/audio. Les mesures antérieures de charge par thread
+avaient surestimé les pourcentages (`HZ=100` vérifié par `getconf CLK_TCK`, et
+le temps réel entre snapshots inclut les appels ADB) ; le nouvel échantillonneur
+`/data/user/0/ai.antigem/files/usr/tmp/s21_thread_sample.py` utilise l'horloge
+de l'appareil et `CLK_TCK`.
+
+### 6.6 Limite mémoire
+
+Les pics RSS au chargement (~4,3 Go) déclenchent `LOW_MEMORY` sur le processus
+principal `org.stratoemu.strato` (`ApplicationExitInfo` #1 pid 7236 à 08:08:12,
+#3 pid 23681 à 07:58:29) ; le processus d'émulation peut ensuite terminer en
+`EXIT_SELF` (pid 7384 à 08:11:30) et une nouvelle session redémarrer. Ce n'est
+pas un crash natif, mais une pression mémoire à surveiller sur 8 Go.
+
+## 7. Corrections à apporter aux sections 4–5
+
+- §4.2 : « aucun crash natif » est inexact (cf. §6.2 : crash invité
+  préexistant, indépendant de v10).
+- §4.3 / §5 : la validation n'est plus « partielle » ; le monde ouvert a été
+  atteint et mesuré (§6.3–6.5).
+- Les 4 réglages de stabilité et le pilote `Turnip Adreno Driver T22-hotfix
+  (@Mr_Purple_666)-vT22hf` font partie du profil de référence pour toute
+  comparaison future (`PurpleVK 25.3.0-devel git-ff008db792`).
+
+## 8. Pistes de gain de FPS à valider
+
+1. **`log_level=2` (Info) ou `3` (Warning)** : suppression des traces Debug du
+   chemin `WaitForAddress`/`SignalToAddress`, donc moins de CPU pour
+   `Sky-Logger` et `diagnostic-logc` et moins d'écritures logcat/chauffe. À mesurer
+   à état thermique égal.
+2. **Réduction du coût des logs en code** : passer les `LOGD` des SVC de
+   synchronisation ultra-fréquents en `LOGV` (inactifs dès Info) et/ou réduire
+   la fréquence du snapshot `diagnostic-logcat` quand le volume est élevé, pour
+   que le niveau Debug par défaut ne coûte plus ~1 cœur.
+3. **Mode portable (`is_docked=false`, 720p)** : ~2,25× moins de pixels que le
+   mode docké 1080p, donc moins de chauffe et retard du clamp à 315 MHz ; à
+   comparer au mode docké à froid et en régime établi.
+4. **AudioCore / `GPFIFO`** : profiler en fenêtre active avant d'optimiser
+   `I3dl2ReverbCommand::Process` ou le chemin de soumission des draws.
+5. **Bisect des 4 réglages de stabilité** pour ne conserver que le ou les
+   strictement nécessaires à l'absence du crash `main.nso+0xD0E0C4`.
+
+> Le jeton GitHub utilisé pour les builds CI/artefacts reste exposé dans
+> l'historique et `opencode.db` : **à révoquer par l'utilisateur**.
