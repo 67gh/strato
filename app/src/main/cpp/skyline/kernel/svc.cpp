@@ -305,7 +305,7 @@ namespace skyline::kernel::svc {
 
         i64 in{static_cast<i64>(ctx.x0)};
         if (in > 0) {
-            LOGD("Sleeping for {}ns", in);
+            LOGV("Sleeping for {}ns", in);
             TRACE_EVENT("kernel", "SleepThread", "duration", in);
 
             struct timespec spec{
@@ -318,7 +318,7 @@ namespace skyline::kernel::svc {
         } else {
             switch (in) {
                 case yieldWithCoreMigration: {
-                    LOGD("Waking any appropriate parked threads and yielding");
+                    LOGV("Waking any appropriate parked threads and yielding");
                     TRACE_EVENT("kernel", "YieldWithCoreMigration");
                     state.scheduler->WakeParkedThread();
                     state.scheduler->Rotate();
@@ -327,7 +327,7 @@ namespace skyline::kernel::svc {
                 }
 
                 case yieldWithoutCoreMigration: {
-                    LOGD("Cooperative yield");
+                    LOGV("Cooperative yield");
                     TRACE_EVENT("kernel", "YieldWithoutCoreMigration");
                     state.scheduler->Rotate();
                     state.scheduler->WaitSchedule();
@@ -335,7 +335,7 @@ namespace skyline::kernel::svc {
                 }
 
                 case yieldToAnyThread: {
-                    LOGD("Parking current thread");
+                    LOGV("Parking current thread");
                     TRACE_EVENT("kernel", "YieldToAnyThread");
                     state.scheduler->ParkThread();
                     state.scheduler->WaitSchedule(false);
@@ -691,13 +691,15 @@ namespace skyline::kernel::svc {
         }
 
         i64 timeout{static_cast<i64>(ctx.x3)};
-        if (waitHandles.size() == 1) {
-            LOGD("Waiting on 0x{:X} for {}ns", waitHandles[0], timeout);
-        } else if (AsyncLogger::CheckLogLevel(AsyncLogger::LogLevel::Debug)) {
-            std::string handleString;
-            for (const auto &handle : waitHandles)
-                handleString += fmt::format("* 0x{:X}\n", handle);
-            LOGD("Waiting on handles:\n{}Timeout: {}ns", handleString, timeout);
+        if (AsyncLogger::CheckLogLevel(AsyncLogger::LogLevel::Verbose)) {
+            if (waitHandles.size() == 1) {
+                LOGV("Waiting on 0x{:X} for {}ns", waitHandles[0], timeout);
+            } else {
+                std::string handleString;
+                for (const auto &handle : waitHandles)
+                    handleString += fmt::format("* 0x{:X}\n", handle);
+                LOGV("Waiting on handles:\n{}Timeout: {}ns", handleString, timeout);
+            }
         }
 
         TRACE_EVENT_FMT("kernel", "WaitSynchronization count={}", numHandles);
@@ -844,14 +846,15 @@ namespace skyline::kernel::svc {
         KHandle requesterHandle{ctx.w2};
 
         i64 timeout{static_cast<i64>(ctx.x3)};
-        LOGD("Waiting on {} with {} for {}ns", fmt::ptr(conditional), fmt::ptr(mutex), timeout);
+        // Condition variable waits/signals are also on the hot synchronization path.
+        LOGV("Waiting on {} with {} for {}ns", fmt::ptr(conditional), fmt::ptr(mutex), timeout);
 
         diagnostics::Activity wait("condition_wait",requesterHandle,reinterpret_cast<uintptr_t>(conditional),static_cast<u64>(timeout));
         auto result{state.process->ConditionVariableWait(conditional, mutex, requesterHandle, timeout)};
         if (result == Result{})
-            LOGD("Waited for {} and reacquired {}", fmt::ptr(conditional), fmt::ptr(mutex));
+            LOGV("Waited for {} and reacquired {}", fmt::ptr(conditional), fmt::ptr(mutex));
         else if (result == result::TimedOut)
-            LOGD("Wait on {} has timed out after {}ns", fmt::ptr(conditional), timeout);
+            LOGV("Wait on {} has timed out after {}ns", fmt::ptr(conditional), timeout);
         ctx.w0 = result;
     }
 
@@ -859,7 +862,7 @@ namespace skyline::kernel::svc {
         auto conditional{reinterpret_cast<u32 *>(ctx.x0)};
         i32 count{static_cast<i32>(ctx.w1)};
 
-        LOGD("Signalling {} for {} waiters", fmt::ptr(conditional), count);
+        LOGV("Signalling {} for {} waiters", fmt::ptr(conditional), count);
         state.process->ConditionVariableSignal(conditional, count);
         ctx.w0 = Result{};
     }
@@ -1263,20 +1266,23 @@ namespace skyline::kernel::svc {
         u32 value{ctx.w2};
         i64 timeout{static_cast<i64>(ctx.x3)};
 
+        // These SVCs are on the guest synchronization hot path (thousands per frame): keep
+        // their traces at Verbose so the default Debug level does not format, enqueue and
+        // re-read logcat lines for every futex-like wait/signal.
         Result result;
         switch (arbitrationType) {
             case ArbitrationType::WaitIfLessThan:
-                LOGD("Waiting on {} if less than {} for {}ns", fmt::ptr(address), value, timeout);
+                LOGV("Waiting on {} if less than {} for {}ns", fmt::ptr(address), value, timeout);
                 result = state.process->WaitForAddress(address, value, timeout, ArbitrationType::WaitIfLessThan);
                 break;
 
             case ArbitrationType::DecrementAndWaitIfLessThan:
-                LOGD("Waiting on and decrementing {} if less than {} for {}ns", fmt::ptr(address), value, timeout);
+                LOGV("Waiting on and decrementing {} if less than {} for {}ns", fmt::ptr(address), value, timeout);
                 result = state.process->WaitForAddress(address, value, timeout, ArbitrationType::DecrementAndWaitIfLessThan);
                 break;
 
             case ArbitrationType::WaitIfEqual:
-                LOGD("Waiting on {} if equal to {} for {}ns", fmt::ptr(address), value, timeout);
+                LOGV("Waiting on {} if equal to {} for {}ns", fmt::ptr(address), value, timeout);
                 result = state.process->WaitForAddress(address, value, timeout, ArbitrationType::WaitIfEqual);
                 break;
 
@@ -1289,11 +1295,11 @@ namespace skyline::kernel::svc {
 
         if (result == Result{})
             [[likely]]
-            LOGD("Waited on {} successfully", fmt::ptr(address));
+            LOGV("Waited on {} successfully", fmt::ptr(address));
         else if (result == result::TimedOut)
-            LOGD("Wait on {} has timed out after {}ns", fmt::ptr(address), timeout);
+            LOGV("Wait on {} has timed out after {}ns", fmt::ptr(address), timeout);
         else if (result == result::InvalidState)
-            LOGD("The value at {} did not satisfy the arbitration condition", fmt::ptr(address));
+            LOGV("The value at {} did not satisfy the arbitration condition", fmt::ptr(address));
 
         ctx.w0 = result;
     }
@@ -1314,17 +1320,17 @@ namespace skyline::kernel::svc {
         Result result;
         switch (signalType) {
             case SignalType::Signal:
-                LOGD("Signalling {} for {} waiters", fmt::ptr(address), count);
+                LOGV("Signalling {} for {} waiters", fmt::ptr(address), count);
                 result = state.process->SignalToAddress(address, value, count, SignalType::Signal);
                 break;
 
             case SignalType::SignalAndIncrementIfEqual:
-                LOGD("Signalling {} and incrementing if equal to {} for {} waiters", fmt::ptr(address), value, count);
+                LOGV("Signalling {} and incrementing if equal to {} for {} waiters", fmt::ptr(address), value, count);
                 result = state.process->SignalToAddress(address, value, count, SignalType::SignalAndIncrementIfEqual);
                 break;
 
             case SignalType::SignalAndModifyBasedOnWaitingThreadCountIfEqual:
-                LOGD("Signalling {} and setting to waiting thread count if equal to {} for {} waiters", fmt::ptr(address), value, count);
+                LOGV("Signalling {} and setting to waiting thread count if equal to {} for {} waiters", fmt::ptr(address), value, count);
                 result = state.process->SignalToAddress(address, value, count, SignalType::SignalAndModifyBasedOnWaitingThreadCountIfEqual);
                 break;
 
@@ -1336,9 +1342,9 @@ namespace skyline::kernel::svc {
         }
 
         if (result == Result{}) [[likely]]
-            LOGD("Signalled {} for {} successfully", fmt::ptr(address), count);
+            LOGV("Signalled {} for {} successfully", fmt::ptr(address), count);
         else if (result == result::InvalidState)
-            LOGD("The value at {} did not satisfy the mutation condition", fmt::ptr(address));
+            LOGV("The value at {} did not satisfy the mutation condition", fmt::ptr(address));
 
         ctx.w0 = result;
     }
