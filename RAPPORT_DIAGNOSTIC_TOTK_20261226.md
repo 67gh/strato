@@ -286,10 +286,15 @@ pas un crash natif, mais une pression mémoire à surveiller sur 8 Go.
    chemin `WaitForAddress`/`SignalToAddress`, donc moins de CPU pour
    `Sky-Logger` et `diagnostic-logc` et moins d'écritures logcat/chauffe. À mesurer
    à état thermique égal.
-2. **Réduction du coût des logs en code** : passer les `LOGD` des SVC de
-   synchronisation ultra-fréquents en `LOGV` (inactifs dès Info) et/ou réduire
-   la fréquence du snapshot `diagnostic-logcat` quand le volume est élevé, pour
-   que le niveau Debug par défaut ne coûte plus ~1 cœur.
+2. **Réduction du coût des logs en code (implémenté, validation en attente)** :
+   commit `4d1db0a1` (« Lower hot guest synchronization SVC logs to Verbose »)
+   passe les `LOGD` des SVC de synchronisation ultra-fréquents
+   (`WaitForAddress`, `SignalToAddress`, `WaitProcessWideKeyAtomic`,
+   `SignalProcessWideKey`, `SleepThread`/yields, `WaitSynchronization`) en
+   `LOGV` (inactifs au niveau Debug par défaut), sans toucher aux traces
+   `TRACE_EVENT` ni à l'enregistreur de diagnostics. CI `52240298216` en cours.
+   Une réduction de la fréquence du snapshot `diagnostic-logcat` quand le volume
+   est élevé reste une piste complémentaire.
 3. **Mode portable (`is_docked=false`, 720p)** : ~2,25× moins de pixels que le
    mode docké 1080p, donc moins de chauffe et retard du clamp à 315 MHz ; à
    comparer au mode docké à froid et en régime établi.
