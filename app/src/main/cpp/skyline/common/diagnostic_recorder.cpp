@@ -23,7 +23,9 @@ namespace skyline::diagnostics {
 static void WriteArtifact(std::string_view kind, Id shader, const void *bytes, std::size_t size, std::string_view extension) noexcept;
 namespace {
     struct Histogram { std::array<std::atomic<Id>, 64> buckets{}; std::atomic<Id> samples{}, sum{}; };
-    std::array<Histogram, static_cast<unsigned>(Timing::Count)> histograms{};
+    constexpr size_t HistogramShards{4};
+    struct alignas(64) HistogramShard { Histogram h; };
+    std::array<std::array<HistogramShard, HistogramShards>, static_cast<unsigned>(Timing::Count)> histograms{};
     std::atomic<Id> lastPresent{};
     struct Artifact { std::string kind, extension; Id shader; std::vector<unsigned char> bytes; };
     std::mutex pendingMutex;
@@ -108,6 +110,15 @@ namespace {
     Id Now() noexcept {
         timespec ts{};clock_gettime(CLOCK_MONOTONIC, &ts);
         return static_cast<Id>(ts.tv_sec) * 1000000000ULL + static_cast<Id>(ts.tv_nsec);
+    }
+    Id CurrentTid() noexcept {
+        // The host thread id never changes; the SVC and pushbuffer hot paths call this several times per event.
+        thread_local const Id tid{static_cast<Id>(syscall(SYS_gettid))};
+        return tid;
+    }
+    unsigned CurrentShard() noexcept {
+        thread_local const unsigned shard{static_cast<unsigned>((static_cast<unsigned>((CurrentTid()*2654435761ULL)>>32))&(HistogramShards-1))};
+        return shard;
     }
     template<std::size_t N> void Copy(char (&dst)[N], std::string_view text) noexcept {
         auto n = std::min(text.size(), N - 1);if(n) std::memcpy(dst, text.data(), n);dst[n] = 0;
@@ -254,26 +265,34 @@ void RecordDuration(Timing kind, Id ns) noexcept {
     if(!RecorderEnabled())return;
     auto index=static_cast<unsigned>(kind);if(index>=histograms.size())return;
     unsigned bucket=0;for(Id v=ns;v>1 && bucket<63;v>>=1)++bucket;
-    auto &h=histograms[index];++h.buckets[bucket];h.sum.fetch_add(ns,std::memory_order_relaxed);++h.samples;
+    auto &h=histograms[index][static_cast<size_t>(CurrentShard())].h;
+    h.buckets[bucket].fetch_add(1,std::memory_order_relaxed);
+    h.sum.fetch_add(ns,std::memory_order_relaxed);
+    h.samples.fetch_add(1,std::memory_order_relaxed);
 }
 bool SessionTraceEnabled() noexcept { return RecorderEnabled() && traceEnabled.load(std::memory_order_relaxed); }
 void GuestThread(Id guest,Id handle,bool exited) noexcept {
     GuestThreadChanged(exited);
     if(!RecorderEnabled())return;
-    activities.Guest(static_cast<Id>(syscall(SYS_gettid)),guest,handle,Now(),exited);
+    activities.Guest(CurrentTid(),guest,handle,Now(),exited);
     Event(exited?"guest_thread_exit":"guest_thread_start",guest,handle);
 }
 void BeginActivity(Id id,std::string_view kind,Id resource,Id address,Id value,std::string_view label) noexcept {
     if(!RecorderEnabled())return;
-    activities.Begin(static_cast<Id>(syscall(SYS_gettid)),id,Now(),kind,resource,address,value,label);
+    activities.Begin(CurrentTid(),id,Now(),kind,resource,address,value,label);
+    if(SessionTraceEnabled())Event("native_call_begin",id,resource,0,kind);
+}
+void BeginActivity(Id id,std::string_view kind,Id resource,Id address,Id value,Id x2,Id x3,Id x4,Id x5,std::string_view label) noexcept {
+    if(!RecorderEnabled())return;
+    activities.Begin(CurrentTid(),id,Now(),kind,resource,address,value,x2,x3,x4,x5,label);
     if(SessionTraceEnabled())Event("native_call_begin",id,resource,0,kind);
 }
 void ActivityArguments(Id id,Id x2,Id x3,Id x4,Id x5) noexcept {
-    if(RecorderEnabled())activities.Arguments(static_cast<Id>(syscall(SYS_gettid)),id,x2,x3,x4,x5);
+    if(RecorderEnabled())activities.Arguments(CurrentTid(),id,x2,x3,x4,x5);
 }
 void EndActivity(Id id,Id result) noexcept {
     if(!RecorderEnabled())return;
-    activities.End(static_cast<Id>(syscall(SYS_gettid)),id,Now(),result);
+    activities.End(CurrentTid(),id,Now(),result);
     if(SessionTraceEnabled())Event("native_call_end",id,result);
 }
 bool RecorderEnabled() noexcept { return enabled.load(std::memory_order_relaxed); }
@@ -287,7 +306,7 @@ void Event(std::string_view kind, Id resource, Id address, Id size, std::string_
     auto &targetCount = ipc ? ipcCount : count;
     const auto capacity = ipc ? IpcCapacity : Capacity;
     auto &e = ipc ? ipcRing[targetHead] : ring[targetHead];e = {};
-    e.sequence = ++total;e.ns = Now();e.tid = static_cast<Id>(syscall(SYS_gettid));e.frame = frames.load();
+    e.sequence = ++total;e.ns = Now();e.tid = CurrentTid();e.frame = frames.load();
     e.operation = correlation.operation;e.submission = correlation.submission;e.pipeline = correlation.pipeline;
     e.resource = resource;e.address = address;e.size = size;Copy(e.kind,kind);Copy(e.text,text);
     if(traceEnabled.load(std::memory_order_relaxed)) {
@@ -425,11 +444,16 @@ bool FlushRecorder(std::string_view reason) noexcept {
         std::ostringstream timings;timings<<"{\"units\":\"nanoseconds\",\"clock\":\"CPU monotonic wall time\",\"percentiles\":\"log2 bucket upper estimates\",\"metrics\":[";
         constexpr const char *names[]={"frame_interval","shader","pipeline","fence_wait","ipc","svc"};
         for(size_t k=0;k<histograms.size();++k) {
-            auto &h=histograms[k];std::array<Id,64> buckets{};Id samples=0;
-            for(size_t i=0;i<64;++i){buckets[i]=h.buckets[i].load();samples+=buckets[i];}
+            std::array<Id,64> buckets{};Id samples=0,sum=0;
+            for(auto &shard:histograms[k]) {
+                const auto &h=shard.h;
+                for(size_t i=0;i<64;++i)buckets[i]+=h.buckets[i].load(std::memory_order_relaxed);
+                samples+=h.samples.load(std::memory_order_relaxed);
+                sum+=h.sum.load(std::memory_order_relaxed);
+            }
             auto percentile=[&](Id percent){if(!samples)return Id{};Id target=(samples*percent+99)/100,seen=0;for(unsigned i=0;i<64;++i){seen+=buckets[i];if(seen>=target)return i==63?UINT64_MAX:((Id{1}<<(i+1))-1);}return UINT64_MAX;};
             if(k)timings<<',';
-            timings<<"{\"name\":\""<<names[k]<<"\",\"samples\":"<<samples<<",\"total_ns\":"<<h.sum.load()<<",\"p50_ns_upper\":"<<percentile(50)<<",\"p95_ns_upper\":"<<percentile(95)<<",\"p99_ns_upper\":"<<percentile(99)<<'}';
+            timings<<"{\"name\":\""<<names[k]<<"\",\"samples\":"<<samples<<",\"total_ns\":"<<sum<<",\"p50_ns_upper\":"<<percentile(50)<<",\"p95_ns_upper\":"<<percentile(95)<<",\"p99_ns_upper\":"<<percentile(99)<<'}';
         }
         timings<<"]}";ok=WriteJson("performance_summary.json",timings.str())&&ok;
         auto p=GetProgress();std::ostringstream status;
@@ -442,7 +466,7 @@ void InitializeRecorder() noexcept {
     pump.Stop();
     activities.Reset();cpuSamples={};traceHead=traceCount=traceBytes=0;traceDrops=traceWritten=traceIoErrors=traceBudgetDrops=threadSnapshotFailures=traceStatusFailures=0;traceRequested=true;traceEnabled.store(true,std::memory_order_relaxed);traceBudgetExhausted.store(false,std::memory_order_relaxed);traceStatusWritten=false;
     {std::lock_guard lock(pendingMutex);pendingArtifacts.clear();pendingBytes=0;}
-    lastPresent=0;for(auto &h:histograms){h.samples=0;h.sum=0;for(auto &b:h.buckets)b=0;}
+    lastPresent=0;for(auto &shards:histograms)for(auto &shard:shards){auto &h=shard.h;h.samples=0;h.sum=0;for(auto &b:h.buckets)b=0;}
     enabled=false;head=count=ipcHead=ipcCount=artifactBytes=artifactCount=0;total=dropped=captures=artifactDrops=mappingDrops=registryDrops=0;
     draws=dispatches=submitted=completed=frames=0;paused=false;frameCapture=false;validationMode=0;shaderCapture=true;
     try {

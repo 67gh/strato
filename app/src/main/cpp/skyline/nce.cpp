@@ -34,8 +34,7 @@ namespace skyline::nce {
         const auto started=std::chrono::steady_clock::now();
         const bool detailed=diagnostics::SessionTraceEnabled() || (diagnostics::RecorderEnabled() && AsyncLogger::CheckLogLevel(AsyncLogger::LogLevel::Verbose));
         auto &input=*reinterpret_cast<kernel::svc::SvcContext *>(ctx);
-        diagnostics::BeginActivity(callId,"svc",svcId,input.x0,input.x1,svc ? svc.name : "unknown");
-        diagnostics::ActivityArguments(callId,input.x2,input.x3,input.x4,input.x5);
+        diagnostics::BeginActivity(callId,"svc",svcId,input.x0,input.x1,input.x2,input.x3,input.x4,input.x5,svc ? svc.name : "unknown");
         if(detailed) {
             auto &r=*reinterpret_cast<kernel::svc::SvcContext *>(ctx);
             diagnostics::Event("svc_arguments",callId,svcId);

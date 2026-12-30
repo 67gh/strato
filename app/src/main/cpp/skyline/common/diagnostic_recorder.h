@@ -10,7 +10,16 @@ namespace skyline::diagnostics {
     struct Correlation { Id operation{}, submission{}, pipeline{}; };
     inline thread_local Correlation correlation{};
     inline std::atomic<Id> nextDiagnosticId{1};
-    inline Id NewId() noexcept { return nextDiagnosticId.fetch_add(1, std::memory_order_relaxed); }
+    inline Id NewId() noexcept {
+        // Hand out per-thread blocks so every SVC/pushbuffer does not contend on one atomic cache line.
+        thread_local Id next{}, end{};
+        if (next == end) {
+            constexpr Id BlockSize{64};
+            next = nextDiagnosticId.fetch_add(BlockSize, std::memory_order_relaxed);
+            end = next + BlockSize;
+        }
+        return next++;
+    }
     struct Scope {
         Correlation previous{correlation};
         Scope(Id submission, Id pipeline = 0) noexcept { correlation = {NewId(), submission, pipeline}; }
@@ -38,6 +47,8 @@ namespace skyline::diagnostics {
     void GuestThread(Id guest, Id handle, bool exited = false) noexcept;
     void BeginActivity(Id id, std::string_view kind, Id resource = 0, Id address = 0,
                        Id value = 0, std::string_view label = {}) noexcept;
+    void BeginActivity(Id id, std::string_view kind, Id resource, Id address, Id value,
+                       Id x2, Id x3, Id x4, Id x5, std::string_view label = {}) noexcept;
     void ActivityArguments(Id id, Id x2, Id x3, Id x4, Id x5) noexcept;
     void EndActivity(Id id, Id result = 0) noexcept;
     class Activity {

@@ -38,13 +38,22 @@ public:
         if(n) std::memcpy(out,value.data(),n);
         out[n]=0;
     }
+    inline static thread_local const ThreadActivities *cachedOwner{};
+    inline static thread_local Slot *cachedSlot{};
+    inline static thread_local Word cachedTid{};
     Slot *Find(Word tid) noexcept {
         if(!tid) return nullptr;
+        // Every hot caller (SVC, pushbuffer) looks up the same thread id repeatedly; cache its slot.
+        if(cachedOwner==this && cachedTid==tid && cachedSlot &&
+           cachedSlot->tid.load(std::memory_order_relaxed)==tid) return cachedSlot;
+        const auto remember=[&](Slot *slot) noexcept {
+            cachedOwner=this;cachedTid=tid;cachedSlot=slot;return slot;
+        };
         // Never recycle slots during a session: old records remain explicit.
-        for(auto &slot:slots) if(slot.tid.load(std::memory_order_acquire)==tid) return &slot;
+        for(auto &slot:slots) if(slot.tid.load(std::memory_order_acquire)==tid) return remember(&slot);
         for(auto &slot:slots) {
             Word empty{};
-            if(slot.tid.compare_exchange_strong(empty,tid,std::memory_order_acq_rel)) return &slot;
+            if(slot.tid.compare_exchange_strong(empty,tid,std::memory_order_acq_rel)) return remember(&slot);
         }
         ++overflow; return nullptr;
     }
@@ -72,6 +81,16 @@ public:
             Copy(c.kind,kind);Copy(c.label,label);s.changed=now;
         });
     }
+    void Begin(Word tid,Word id,Word now,std::string_view kind,Word resource,
+               Word address,Word value,Word x2,Word x3,Word x4,Word x5,
+               std::string_view label) noexcept {
+        Update(tid,[&](State &s,Slot &slot){
+            if(s.depth==s.calls.size()){++slot.lost;return;}
+            auto &c=s.calls[s.depth++]; c={id,now,resource,address,value};
+            c.extra={x2,x3,x4,x5};
+            Copy(c.kind,kind);Copy(c.label,label);s.changed=now;
+        });
+    }
     void Arguments(Word tid,Word id,Word x2,Word x3,Word x4,Word x5) noexcept {
         Update(tid,[&](State &s,Slot &slot){
             for(unsigned i=s.depth;i>0;--i)if(s.calls[i-1].id==id){s.calls[i-1].extra={x2,x3,x4,x5};return;}
@@ -89,7 +108,8 @@ public:
         });
     }
     void Reset() noexcept {
-        overflow=0;for(auto &s:slots){s.state={};s.lost=0;s.tid=0;}
+        overflow=0;cachedOwner=nullptr;cachedSlot=nullptr;cachedTid=0;
+        for(auto &s:slots){s.state={};s.lost=0;s.tid=0;}
     }
 };
 }
