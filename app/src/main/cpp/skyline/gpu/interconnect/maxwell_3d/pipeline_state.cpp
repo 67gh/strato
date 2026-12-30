@@ -428,7 +428,7 @@ namespace skyline::gpu::interconnect::maxwell3d {
         globalShaderConfig.Update(packedState);
 
         if (pipeline) {
-            if (auto newPipeline{pipeline->LookupNext(packedState)}) {
+            if (auto newPipeline{pipeline->LookupNext(packedState)}; newPipeline && newPipeline->MatchesTexelTypes(ctx, textures, constantBuffers)) {
                 pipeline = newPipeline;
                 return;
             }

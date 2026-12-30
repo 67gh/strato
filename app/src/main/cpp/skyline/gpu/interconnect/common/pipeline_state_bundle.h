@@ -47,8 +47,19 @@ namespace skyline::gpu::interconnect {
         };
         static_assert(sizeof(TextureTypeEntry) == 0x8);
 
+        /**
+         * @brief Holds the numeric interpretation of a TIC entry read at pipeline creation time
+         * @note This struct *MUST* not be modified without a pipeline cache version bump
+         */
+        struct TexelBufferNumericTypeEntry {
+            u32 index;
+            Shader::ImageNumericType type;
+        };
+        static_assert(sizeof(TexelBufferNumericTypeEntry) == 0x8);
+
         boost::container::small_vector<ConstantBufferValue, 4> constantBufferValues;
         boost::container::small_vector<TextureTypeEntry, 4> textureTypes;
+        boost::container::small_vector<TexelBufferNumericTypeEntry, 4> texelBufferNumericTypes;
 
         std::vector<PipelineStage> pipelineStages{};
 
@@ -76,6 +87,11 @@ namespace skyline::gpu::interconnect {
         void AddTextureType(u32 index, Shader::TextureType type);
 
         /**
+         * @brief Adds a texel buffer numeric type value for a given TIC index to the bundle
+         */
+        void AddTexelBufferNumericType(u32 index, Shader::ImageNumericType type);
+
+        /**
          * @brief Adds a constant buffer value for a given offset and shader stage to the bundle
          */
         void AddConstantBufferValue(u32 shaderStage, u32 index, u32 offset, u32 value);
@@ -99,6 +115,11 @@ namespace skyline::gpu::interconnect {
          * @brief Returns the texture type for a given offset
          */
         Shader::TextureType LookupTextureType(u32 index);
+
+        /**
+         * @brief Returns the texel buffer numeric type for a given TIC index
+         */
+        Shader::ImageNumericType LookupTexelBufferNumericType(u32 index);
 
         /**
          * @brief Returns the constant buffer value for a given offset and shader stage

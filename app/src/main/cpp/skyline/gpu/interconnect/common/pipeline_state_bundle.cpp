@@ -18,6 +18,7 @@ namespace skyline::gpu::interconnect {
         key.resize(newKey.size());
         span(key).copy_from(newKey);
         textureTypes.clear();
+        texelBufferNumericTypes.clear();
         constantBufferValues.clear();
     }
 
@@ -32,6 +33,10 @@ namespace skyline::gpu::interconnect {
 
     void PipelineStateBundle::AddTextureType(u32 index, Shader::TextureType type) {
         textureTypes.push_back({index, type});
+    }
+
+    void PipelineStateBundle::AddTexelBufferNumericType(u32 index, Shader::ImageNumericType type) {
+        texelBufferNumericTypes.push_back({index, type});
     }
 
     void PipelineStateBundle::AddConstantBufferValue(u32 shaderStage, u32 index, u32 offset, u32 value) {
@@ -55,6 +60,14 @@ namespace skyline::gpu::interconnect {
         return it->type;
     }
 
+    Shader::ImageNumericType PipelineStateBundle::LookupTexelBufferNumericType(u32 index) {
+        auto it{ranges::find_if(texelBufferNumericTypes, [index](const auto &entry) { return entry.index == index; })};
+        if (it == texelBufferNumericTypes.end())
+            throw exception("Failed to find texel buffer numeric type for index: 0x{:X}", index);
+
+        return it->type;
+    }
+
     u32 PipelineStateBundle::LookupConstantBufferValue(u32 shaderStage, u32 index, u32 offset) {
         auto it{ranges::find_if(constantBufferValues, [index, offset, shaderStage](const auto &val) { return  val.index == index && val.offset == offset && val.shaderStage == shaderStage; })};
         if (it == constantBufferValues.end())
@@ -71,6 +84,7 @@ namespace skyline::gpu::interconnect {
         u32 keySize;
         u32 constantBufferValueCount
         u32 textureTypeCount
+        u32 texelBufferNumericTypeCount
         u32 pipelineStageCount
         u8 key[keySize];
 
@@ -86,6 +100,11 @@ namespace skyline::gpu::interconnect {
             u32 (Shader::TextureType) type;
         } textureType[textureTypeCount];
 
+        struct TexelBufferNumericType {
+            u32 index;
+            u32 (Shader::ImageNumericType) type;
+        } texelBufferNumericTypes[texelBufferNumericTypeCount];
+
         struct PipelineStage {
             u32 binaryBaseOffset
             u32 binarySize
@@ -97,6 +116,7 @@ namespace skyline::gpu::interconnect {
         u32 keySize;
         u32 constantBufferValueCount;
         u32 textureTypeCount;
+        u32 texelBufferNumericTypeCount;
         u32 pipelineStageCount;
     };
 
@@ -140,6 +160,11 @@ namespace skyline::gpu::interconnect {
         textureTypes.insert(textureTypes.end(), readTextureTypes.begin(), readTextureTypes.end());
         offset += header.textureTypeCount * sizeof(TextureTypeEntry);
 
+        auto readTexelBufferNumericTypes{data.subspan(offset, header.texelBufferNumericTypeCount * sizeof(TexelBufferNumericTypeEntry)).cast<TexelBufferNumericTypeEntry>()};
+        texelBufferNumericTypes.reserve(header.texelBufferNumericTypeCount);
+        texelBufferNumericTypes.insert(texelBufferNumericTypes.end(), readTexelBufferNumericTypes.begin(), readTexelBufferNumericTypes.end());
+        offset += header.texelBufferNumericTypeCount * sizeof(TexelBufferNumericTypeEntry);
+
         pipelineStages.resize(header.pipelineStageCount);
         for (u32 i{}; i < header.pipelineStageCount; i++) {
             const auto &pipelineHeader{data.subspan(offset).as<PipelineBinaryDataHeader>()};
@@ -159,6 +184,7 @@ namespace skyline::gpu::interconnect {
                                         key.size() +
                                         constantBufferValues.size() * sizeof(ConstantBufferValue) +
                                         textureTypes.size() * sizeof(TextureTypeEntry) +
+                                        texelBufferNumericTypes.size() * sizeof(TexelBufferNumericTypeEntry) +
                                         std::accumulate(pipelineStages.begin(), pipelineStages.end(), 0UL, [](size_t acc, const auto &stage) {
                                             return acc + sizeof(PipelineBinaryDataHeader) + stage.binary.size();
                                         }))};
@@ -172,6 +198,7 @@ namespace skyline::gpu::interconnect {
         header.keySize = static_cast<u32>(key.size());
         header.constantBufferValueCount = static_cast<u32>(constantBufferValues.size());
         header.textureTypeCount = static_cast<u32>(textureTypes.size());
+        header.texelBufferNumericTypeCount = static_cast<u32>(texelBufferNumericTypes.size());
         header.pipelineStageCount = static_cast<u32>(pipelineStages.size());
 
         data.subspan(offset, header.keySize).copy_from(key);
@@ -182,6 +209,9 @@ namespace skyline::gpu::interconnect {
 
         data.subspan(offset, header.textureTypeCount * sizeof(TextureTypeEntry)).copy_from(textureTypes);
         offset += header.textureTypeCount * sizeof(TextureTypeEntry);
+
+        data.subspan(offset, header.texelBufferNumericTypeCount * sizeof(TexelBufferNumericTypeEntry)).copy_from(texelBufferNumericTypes);
+        offset += header.texelBufferNumericTypeCount * sizeof(TexelBufferNumericTypeEntry);
 
         for (const auto &stage : pipelineStages) {
             auto &pipelineHeader{data.subspan(offset).as<PipelineBinaryDataHeader>()};

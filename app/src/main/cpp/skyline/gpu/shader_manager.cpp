@@ -175,8 +175,9 @@ namespace skyline::gpu {
         return seed;
     }
 
-    ShaderManager::DependencyRecorder::DependencyRecorder(const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType)
-        : constantBufferRead{constantBufferRead}, getTextureType{getTextureType} {}
+    ShaderManager::DependencyRecorder::DependencyRecorder(const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType,
+                                                          const GetTexelBufferNumericType &getTexelBufferNumericType)
+        : constantBufferRead{constantBufferRead}, getTextureType{getTextureType}, getTexelBufferNumericType{getTexelBufferNumericType} {}
 
     u32 ShaderManager::DependencyRecorder::ReadConstantBuffer(u32 index, u32 offset) {
         u64 key{(u64(index) << 32) | offset};
@@ -194,6 +195,15 @@ namespace skyline::gpu {
         auto type{getTextureType(index)};
         textureTypes.emplace(index, type);
         dependencies.push_back({ShaderCacheDependency::Type::TextureType, index, 0, static_cast<u32>(type)});
+        return type;
+    }
+
+    Shader::ImageNumericType ShaderManager::DependencyRecorder::ReadTexelBufferNumericType(u32 index) {
+        if (auto it{texelBufferNumericTypes.find(index)}; it != texelBufferNumericTypes.end())
+            return it->second;
+        auto type{getTexelBufferNumericType(index)};
+        texelBufferNumericTypes.emplace(index, type);
+        dependencies.push_back({ShaderCacheDependency::Type::TexelBufferNumericType, index, 0, static_cast<u32>(type)});
         return type;
     }
 
@@ -348,7 +358,8 @@ namespace skyline::gpu {
 
     const CachedGraphicsStage *ShaderManager::LookupGraphicsStage(const GraphicsStageCacheKey &key,
                                                                   const ConstantBufferRead &constantBufferRead,
-                                                                  const GetTextureType &getTextureType) {
+                                                                  const GetTextureType &getTextureType,
+                                                                  const GetTexelBufferNumericType &getTexelBufferNumericType) {
         std::vector<const CachedGraphicsStage *> candidates;
         {
             std::scoped_lock lock{graphicsStageCacheMutex};
@@ -365,10 +376,17 @@ namespace skyline::gpu {
             for (const auto &dependency : entry->dependencies) {
                 u32 value{};
                 try {
-                    if (dependency.type == ShaderCacheDependency::Type::ConstantBufferValue)
-                        value = constantBufferRead(dependency.index, dependency.offset);
-                    else
-                        value = static_cast<u32>(getTextureType(dependency.index));
+                    switch (dependency.type) {
+                        case ShaderCacheDependency::Type::ConstantBufferValue:
+                            value = constantBufferRead(dependency.index, dependency.offset);
+                            break;
+                        case ShaderCacheDependency::Type::TextureType:
+                            value = static_cast<u32>(getTextureType(dependency.index));
+                            break;
+                        case ShaderCacheDependency::Type::TexelBufferNumericType:
+                            value = static_cast<u32>(getTexelBufferNumericType(dependency.index));
+                            break;
+                    }
                 } catch (...) {
                     match = false;
                     break;

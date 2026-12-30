@@ -19,6 +19,11 @@ namespace skyline::gpu::interconnect {
         virtual Shader::TextureType GetTextureType(u32 index) const = 0;
 
         /**
+         * @return The numeric interpretation for the TIC entry at the given index
+         */
+        virtual Shader::ImageNumericType GetTexelBufferNumericType(u32 index) const = 0;
+
+        /**
          * @return The value of the constant buffer at the given index, offset and stage
          */
         virtual u32 GetConstantBufferValue(u32 shaderStage, u32 index, u32 offset) const = 0;

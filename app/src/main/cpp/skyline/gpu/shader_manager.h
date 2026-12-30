@@ -29,6 +29,7 @@ namespace skyline::gpu {
         enum class Type : u8 {
             ConstantBufferValue,
             TextureType,
+            TexelBufferNumericType,
         };
 
         Type type;
@@ -103,6 +104,7 @@ namespace skyline::gpu {
       public:
         using ConstantBufferRead = std::function<u32(u32 index, u32 offset)>; //!< A function which reads a constant buffer at the specified offset and returns the value
         using GetTextureType = std::function<Shader::TextureType(u32 handle)>; //!< A function which determines the type of a texture from its handle by checking the corresponding TIC
+        using GetTexelBufferNumericType = std::function<Shader::ImageNumericType(u32 handle)>; //!< A function which determines the numeric interpretation of a texel buffer TIC entry
 
         struct ProgramHeaderInfo {
             Shader::OutputTopology outputTopology{};
@@ -116,16 +118,21 @@ namespace skyline::gpu {
           private:
             const ConstantBufferRead &constantBufferRead;
             const GetTextureType &getTextureType;
+            const GetTexelBufferNumericType &getTexelBufferNumericType;
             std::unordered_map<u64, u32> constantBufferValues;
             std::unordered_map<u32, Shader::TextureType> textureTypes;
+            std::unordered_map<u32, Shader::ImageNumericType> texelBufferNumericTypes;
             std::vector<ShaderCacheDependency> dependencies;
 
           public:
-            DependencyRecorder(const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType);
+            DependencyRecorder(const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType,
+                               const GetTexelBufferNumericType &getTexelBufferNumericType);
 
             u32 ReadConstantBuffer(u32 index, u32 offset);
 
             Shader::TextureType ReadTextureType(u32 index);
+
+            Shader::ImageNumericType ReadTexelBufferNumericType(u32 index);
 
             std::vector<ShaderCacheDependency> TakeDependencies();
         };
@@ -175,7 +182,7 @@ namespace skyline::gpu {
          * @brief Looks up a compiled graphics stage matching the key and current dynamic state
          * @note On a cache hit the recorded dynamic dependencies are replayed through the supplied callbacks so they are persisted by the pipeline state bundle
          */
-        const CachedGraphicsStage *LookupGraphicsStage(const GraphicsStageCacheKey &key, const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType);
+        const CachedGraphicsStage *LookupGraphicsStage(const GraphicsStageCacheKey &key, const ConstantBufferRead &constantBufferRead, const GetTextureType &getTextureType, const GetTexelBufferNumericType &getTexelBufferNumericType);
 
         /**
          * @brief Stores a newly compiled graphics stage in the cache

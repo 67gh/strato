@@ -204,6 +204,32 @@ namespace skyline::gpu::interconnect::maxwell3d {
         return info;
     }
 
+    template<typename ReadConstantBuffer, typename GetNumericType>
+    static void SpecialiseTexelBufferNumericTypes(Shader::Info &info, const ReadConstantBuffer &readConstantBuffer, const GetNumericType &getNumericType) {
+        auto readDescriptorHandle{[&](const auto &desc, u32 arrayIdx) -> u32 {
+            const u32 elemOffset{arrayIdx << desc.size_shift};
+            const u32 primaryVal{readConstantBuffer(desc.cbuf_index, desc.cbuf_offset + elemOffset)};
+            if constexpr (requires { desc.has_secondary; }) {
+                if (desc.has_secondary) {
+                    const u32 secondaryVal{readConstantBuffer(desc.secondary_cbuf_index, desc.secondary_cbuf_offset + elemOffset)};
+                    return (primaryVal << desc.shift_left) | (secondaryVal << desc.secondary_shift_left);
+                }
+            }
+            if constexpr (requires { desc.shift_left; })
+                return primaryVal << desc.shift_left;
+            else
+                return primaryVal;
+        }};
+
+        // Texel buffer SPIR-V image types must match the bound TIC numeric interpretation.
+        for (auto &desc : info.texture_buffer_descriptors)
+            desc.numeric_type = getNumericType(readDescriptorHandle(desc, 0));
+        for (auto &desc : info.image_buffer_descriptors) {
+            if (desc.format == Shader::ImageFormat::Typeless)
+                desc.numeric_type = getNumericType(readDescriptorHandle(desc, 0));
+        }
+    }
+
     static std::array<ShaderStage, engine::ShaderStageCount> MakePipelineShaders(GPU &gpu, const PipelineStateAccessor &accessor, const PackedPipelineState &packedState) {
         using PipelineStage = engine::Pipeline::Shader::Type;
         auto pipelineStage{[](u32 i) { return static_cast<PipelineStage>(i); }};
@@ -236,6 +262,7 @@ namespace skyline::gpu::interconnect::maxwell3d {
 
         std::unordered_map<CbufMemoKey, u32, CbufMemoHash> cbufMemo;
         std::unordered_map<u32, Shader::TextureType> textureMemo;
+        std::unordered_map<u32, Shader::ImageNumericType> texelBufferNumericMemo;
         auto readConstantBuffer{[&](u32 shaderStage, u32 index, u32 offset) -> u32 {
             CbufMemoKey key{shaderStage, index, offset};
             if (auto it{cbufMemo.find(key)}; it != cbufMemo.end())
@@ -249,6 +276,13 @@ namespace skyline::gpu::interconnect::maxwell3d {
                 return it->second;
             auto type{accessor.GetTextureType(BindlessHandle{ .raw = index }.textureIndex)};
             textureMemo.emplace(index, type);
+            return type;
+        }};
+        auto getTexelBufferNumericType{[&](u32 index) -> Shader::ImageNumericType {
+            if (auto it{texelBufferNumericMemo.find(index)}; it != texelBufferNumericMemo.end())
+                return it->second;
+            auto type{accessor.GetTexelBufferNumericType(BindlessHandle{ .raw = index }.textureIndex)};
+            texelBufferNumericMemo.emplace(index, type);
             return type;
         }};
 
@@ -294,6 +328,9 @@ namespace skyline::gpu::interconnect::maxwell3d {
             }};
             ShaderManager::GetTextureType stageGetTextureType{[&](u32 index) -> Shader::TextureType {
                 return getTextureType(index);
+            }};
+            ShaderManager::GetTexelBufferNumericType stageGetTexelBufferNumericType{[&](u32 index) -> Shader::ImageNumericType {
+                return getTexelBufferNumericType(index);
             }};
 
             Shader::Stage compilerStage{};
@@ -348,18 +385,21 @@ namespace skyline::gpu::interconnect::maxwell3d {
                 key.binaryHash = XXH64(binary.binary.data(), binary.binary.size_bytes(), 0);
             }
 
-            const CachedGraphicsStage *entry{gpu.shader->LookupGraphicsStage(key, stageCbufRead, stageGetTextureType)};
+            const CachedGraphicsStage *entry{gpu.shader->LookupGraphicsStage(key, stageCbufRead, stageGetTextureType, stageGetTexelBufferNumericType)};
             if (entry) {
                 bindings = entry->outgoingBindings;
             } else {
                 ensurePoolsReset();
 
-                ShaderManager::DependencyRecorder recorder{stageCbufRead, stageGetTextureType};
+                ShaderManager::DependencyRecorder recorder{stageCbufRead, stageGetTextureType, stageGetTexelBufferNumericType};
                 ShaderManager::ConstantBufferRead recordedCbufRead{[&](u32 index, u32 offset) -> u32 {
                     return recorder.ReadConstantBuffer(index, offset);
                 }};
                 ShaderManager::GetTextureType recordedGetTextureType{[&](u32 index) -> Shader::TextureType {
                     return recorder.ReadTextureType(index);
+                }};
+                ShaderManager::GetTexelBufferNumericType recordedGetTexelBufferNumericType{[&](u32 index) -> Shader::ImageNumericType {
+                    return recorder.ReadTexelBufferNumericType(index);
                 }};
 
                 Shader::IR::Program program;
@@ -394,6 +434,8 @@ namespace skyline::gpu::interconnect::maxwell3d {
                         packedState.viewportTransformEnable,
                         recordedCbufRead, recordedGetTextureType);
                 }
+
+                SpecialiseTexelBufferNumericTypes(program.info, recordedCbufRead, recordedGetTexelBufferNumericType);
 
                 auto rawStores{program.info.stores};
                 auto rawEmulatedLayer{program.info.emulated_layer};
@@ -829,6 +871,31 @@ namespace skyline::gpu::interconnect::maxwell3d {
         accessor.MarkComplete();
     }
 
+    bool Pipeline::MatchesTexelTypes(InterconnectContext &ctx, Textures &textures, ConstantBufferSet &constantBuffers) const {
+        for (size_t i{}; i < engine::ShaderStageCount; i++) {
+            if (!(stageMask & (1 << i)))
+                continue;
+            const auto &stage{descriptorInfo.stages[i]};
+            for (const auto &desc : stage.uniformTexelBufferDescs) {
+                for (u32 arrayIdx{}; arrayIdx < desc.count; arrayIdx++) {
+                    BindlessHandle handle{ReadBindlessHandle(ctx, constantBuffers[i], desc, arrayIdx)};
+                    if (desc.numeric_type != textures.GetTexelBufferNumericType(ctx, handle.textureIndex))
+                        return false;
+                }
+            }
+            for (const auto &desc : stage.storageTexelBufferDescs) {
+                if (desc.format != Shader::ImageFormat::Typeless)
+                    continue;
+                for (u32 arrayIdx{}; arrayIdx < desc.count; arrayIdx++) {
+                    BindlessHandle handle{ReadBindlessHandle(ctx, constantBuffers[i], desc, arrayIdx)};
+                    if (desc.numeric_type != textures.GetTexelBufferNumericType(ctx, handle.textureIndex))
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void Pipeline::SyncCachedStorageBufferViews(ContextTag executionTag) {
         if (lastExecutionTag != executionTag) {
             for (auto &view : storageBufferViews)
@@ -1145,28 +1212,32 @@ namespace skyline::gpu::interconnect::maxwell3d {
             while (bundle.Deserialise(stream)) {
                 lastKnownGoodOffset = stream.tellg();
                 auto accessor{FilePipelineStateAccessor{bundle}};
-                auto *pipeline{map.emplace(bundle.GetKey<PackedPipelineState>(), std::make_unique<Pipeline>(gpu, accessor, bundle.GetKey<PackedPipelineState>())).first.value().get()};
-                skyline::diagnostics::Event("pipeline_from_cache", reinterpret_cast<uintptr_t>(pipeline));
+                auto pipeline{std::make_unique<Pipeline>(gpu, accessor, bundle.GetKey<PackedPipelineState>())};
+                auto *pipelinePtr{pipeline.get()};
+                map[bundle.GetKey<PackedPipelineState>()].push_back(std::move(pipeline));
+                skyline::diagnostics::Event("pipeline_from_cache", reinterpret_cast<uintptr_t>(pipelinePtr));
                 #ifdef PIPELINE_STATS
-                auto sharedIt{sharedPipelines.find(pipeline->sourcePackedState.shaderHashes)};
+                auto sharedIt{sharedPipelines.find(pipelinePtr->sourcePackedState.shaderHashes)};
                 if (sharedIt == sharedPipelines.end())
-                    sharedPipelines.emplace(pipeline->sourcePackedState.shaderHashes, std::list<Pipeline *>{pipeline});
+                    sharedPipelines.emplace(pipelinePtr->sourcePackedState.shaderHashes, std::list<Pipeline *>{pipelinePtr});
                 else
-                    sharedIt->second.push_back(pipeline);
+                    sharedIt->second.push_back(pipelinePtr);
                 #else
-                (void)pipeline;
+                (void)pipelinePtr;
                 #endif
             }
 
             gpu.graphicsPipelineAssembler->WaitIdle();
-            LOGI("Loaded {} graphics pipelines in {}ms", map.size(), (util::GetTimeNs() - startTime) / constant::NsInMillisecond);
-            {
-                size_t withUnwritten{};
-                for (auto &entry : map)
-                    if (!entry.second->DescribeUnwrittenDescriptors().empty())
+            size_t pipelineCount{};
+            size_t withUnwritten{};
+            for (auto &entry : map) {
+                pipelineCount += entry.second.size();
+                for (auto &pipeline : entry.second)
+                    if (!pipeline->DescribeUnwrittenDescriptors().empty())
                         withUnwritten++;
-                diagnostics::Record("pipeline", fmt::format("loaded {} pipelines from the cache, {} of them have unwritten descriptors", map.size(), withUnwritten));
             }
+            LOGI("Loaded {} graphics pipelines in {}ms", pipelineCount, (util::GetTimeNs() - startTime) / constant::NsInMillisecond);
+            diagnostics::Record("pipeline", fmt::format("loaded {} pipelines from the cache, {} of them have unwritten descriptors", pipelineCount, withUnwritten));
 
             gpu.graphicsPipelineAssembler->SavePipelineCache();
 
@@ -1191,30 +1262,37 @@ namespace skyline::gpu::interconnect::maxwell3d {
     }
 
     Pipeline *PipelineManager::FindOrCreate(InterconnectContext &ctx, Textures &textures, ConstantBufferSet &constantBuffers, const PackedPipelineState &packedState, const std::array<ShaderBinary, engine::PipelineCount> &shaderBinaries) {
-        auto it{map.find(packedState)};
-        if (it != map.end())
-            return it->second.get();
+        auto &variants{map[packedState]};
+        for (auto &pipeline : variants)
+            if (pipeline->MatchesTexelTypes(ctx, textures, constantBuffers))
+                return pipeline.get();
 
+        // Retain old variants: in-flight command buffers can still reference them.
         auto bundle{std::make_unique<PipelineStateBundle>()};
         bundle->Reset(packedState);
         auto accessor{RuntimeGraphicsPipelineStateAccessor{std::move(bundle), ctx, textures, constantBuffers, shaderBinaries}};
-        auto *pipeline{map.emplace(packedState, std::make_unique<Pipeline>(ctx.gpu, accessor, packedState)).first->second.get()};
+        auto pipeline{std::make_unique<Pipeline>(ctx.gpu, accessor, packedState)};
+        auto *pipelinePtr{pipeline.get()};
+        variants.push_back(std::move(pipeline));
 
         {
             // Descriptor types that are declared in the layout but never written, a shader reading one is a candidate for a GPU fault
-            auto unwritten{pipeline->DescribeUnwrittenDescriptors()};
-            diagnostics::Record("pipeline", fmt::format("graphics pipeline #{} created at {}{}", map.size(), fmt::ptr(pipeline), unwritten.empty() ? ", all descriptors are written" : ", UNWRITTEN descriptors:" + unwritten));
+            auto unwritten{pipelinePtr->DescribeUnwrittenDescriptors()};
+            size_t pipelineCount{};
+            for (const auto &entry : map)
+                pipelineCount += entry.second.size();
+            diagnostics::Record("pipeline", fmt::format("graphics pipeline #{} created at {}{}", pipelineCount, fmt::ptr(pipelinePtr), unwritten.empty() ? ", all descriptors are written" : ", UNWRITTEN descriptors:" + unwritten));
         }
 
         #ifdef PIPELINE_STATS
-        auto sharedIt{sharedPipelines.find(pipeline->sourcePackedState.shaderHashes)};
+        auto sharedIt{sharedPipelines.find(pipelinePtr->sourcePackedState.shaderHashes)};
         if (sharedIt == sharedPipelines.end())
-            sharedPipelines.emplace(pipeline->sourcePackedState.shaderHashes, std::list<Pipeline *>{pipeline});
+            sharedPipelines.emplace(pipelinePtr->sourcePackedState.shaderHashes, std::list<Pipeline *>{pipelinePtr});
         else
-            sharedIt->second.push_back(pipeline);
+            sharedIt->second.push_back(pipelinePtr);
         #endif
 
-        return pipeline;
+        return pipelinePtr;
     }
 }
 

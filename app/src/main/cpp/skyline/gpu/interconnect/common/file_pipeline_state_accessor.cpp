@@ -10,6 +10,10 @@ namespace skyline::gpu::interconnect::maxwell3d {
         return bundle.LookupTextureType(index);
     }
 
+    Shader::ImageNumericType FilePipelineStateAccessor::GetTexelBufferNumericType(u32 index) const {
+        return bundle.LookupTexelBufferNumericType(index);
+    }
+
     u32 FilePipelineStateAccessor::GetConstantBufferValue(u32 shaderStage, u32 index, u32 offset) const {
         return bundle.LookupConstantBufferValue(shaderStage, index, offset);
     }
