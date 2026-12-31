@@ -305,3 +305,88 @@ pas un crash natif, mais une pression mémoire à surveiller sur 8 Go.
 
 > Le jeton GitHub utilisé pour les builds CI/artefacts reste exposé dans
 > l'historique et `opencode.db` : **à révoquer par l'utilisateur**.
+
+## 9. Validation v11–v12 et réduction du coût de journalisation (29–30 décembre 2026)
+
+### 9.1 Niveau de log : correction d'interprétation
+
+L'énumération réelle est `Verbose=0, Debug=1, Info=2, Warning=3, Error=4,
+Disabled=5` (défaut = Info=2). Les essais « log_level=1 » du 29/12 étaient
+donc en **Debug**, pas en Info : `emulation.log` contient ~148 118 lignes
+DEBUG + 16 209 WARNING `rate_limited` (~36 Mo sur la session monde), et les
+threads `Sky-Logger` (écriture asynchrone) et `diagnostic-logc` (snapshots
+`logcat -d` toutes les 2 s) consomment ~0,8 cœur à eux seuls.
+
+### 9.2 v11 en monde ouvert, `log_level=1` (Debug)
+
+Session `1798522673852-4686-3d518c04`, configuration anti-crash stable
+(`force_triple_buffering=true`, `executor_slot_count_scale=4`,
+`enable_fast_readback_writes=false`, `free_guest_texture_memory=false`,
+`is_docked=false`, `is_audio_output_disabled=true`, diagnostic `0 0 0`,
+pilote Turnip T22-hotfix) :
+
+- chargement du monde ~417 s après lancement (~60 s après appui sur
+  « Load ») ;
+- monde ouvert : **6–9 FPS**, CPU 3,2–3,7 cœurs, RSS 4,1–4,4 Go,
+  `gpu_allocated_bytes` ~1,50 Go, `MemAvailable` ~1,0 Go, 54 threads
+  invités, 4 625 pipelines compilés, aucun crash/OOM ; arrêt par
+  `am force-stop` ;
+- `performance_summary` : `frame_interval` 13 967 échantillons, `shader`
+  3 241, `pipeline` 4 602, `ipc` 327 089, `svc` 6 885 802 ;
+- profil simpleperf monde chaud (`-f 99 --duration 8`, 3 162 échantillons) :
+  `unknown` (code JIT/traduit) 34,75 %, `libskyline.so` 23,05 %,
+  `[kernel.kallsyms]` 22,65 %, `libc.so` 11,04 %, Turnip 2,60 % ;
+  threads chauds : `GPFIFO` 80–93 %, `HOS-1` 78–86 %, `Sky-Logger`
+  28–37 %, `diagnostic-logc` 19–53 %.
+- Rappel : `VK_ERROR_DEVICE_LOST` (`tu_knl_kgsl.cc:1583 submit failed:
+  Protocol error`) observé une fois sans cache disque au chargement
+  (session `1798494361575-8318-88a32e13`), non réapparu avec le cache
+  restauré ; cause exacte non déterminée.
+
+### 9.3 v11 en monde ouvert, `log_level=5` (Disabled)
+
+Session `1798523964373-12257-59ccad4c` :
+
+- monde atteint **~14 s après l'appui sur « Load »** ;
+- **7–8 FPS**, CPU ~311 % d'un cœur, RSS pic 4,90 Go puis 4,67–4,77 Go,
+  `MemAvailable` ~0,97–0,98 Go, 4 626 pipelines ;
+- `top -H` : `GPFIFO` 93 %, `HOS-1` 83 %, `Sky-CmdRecord` 31 %, plus de
+  `Sky-Logger` ni de `diagnostic-logc` ;
+- thermique toujours limitant : GPU 68,7 °C, `thermal_pwrlevel=9`,
+  `Thermal Status: 4`, GPU 315 MHz à 59 % d'occupation, gros cœurs
+  960 MHz.
+
+La réduction du bruit de logs ne change donc pas le plafond en charge
+secteur à chaud : le bridage thermique reste le facteur dominant des FPS
+absolus en monde ouvert.
+
+### 9.4 Correctif v12 du coût de l'enregistreur de diagnostics
+
+Commit `680f6326` (initialement `0bb5386b`, rebasé) « Reduce diagnostic
+recorder overhead on hot threads » :
+
+- cache slot/tid en thread-local dans `DiagnosticRecorder` ;
+- allocation d'IDs `NewId` par blocs thread-local ;
+- `BeginActivity` fusionné avec ses arguments ;
+- histogrammes shardés/relaxed dans `ThreadActivities`.
+
+Tests hôtes : `tools/diagnostics_tests/run.py` et
+`tools/thread_trace_tests/run.py` (5 variantes, ASan/UBSan) **PASS**.
+
+### 9.5 Build CI v12 et statut de la validation TotK
+
+- Run CI `52752553162` sur `33d5d175` **SUCCESS** (2026-12-30T13:06:51Z,
+  job `163272888636`) ; bump CI `5c509893` (versionCode 12). APK
+  `strato-mainline-release.apk` 28 539 708 octets, sha256
+  `296fe5b98d8668dec3944c872ae644d1fe6ee6437e525106ba2feeb9587b7302`,
+  installé sur le S21 (`versionName`
+  `v2026.12.28-6891f59fb9a0-master-5c509893ca9e`).
+- La v12 contient à la fois la réduction de surcoût de l'enregistreur
+  de diagnostics (`680f6326`) et le correctif DBZ des texel buffers TIC
+  (`33d5d175`).
+- **Mesure monde ouvert TotK v12 non réalisée** : le S21 a d'abord été
+  occupé par le test DBZ puis est devenu injoignable en ADB à partir du
+  31/12 ~01:32 (l'AP Wi-Fi partagé `9835855768-2G` a aussi disparu le
+  31/12 ~09:26 UTC, scan ZeroTier vide). Aucun gain FPS v12 sur TotK ne
+  peut donc être affirmé pour l'instant ; la configuration stable et les
+  baselines v11 restent la référence à comparer dès reconnexion.
